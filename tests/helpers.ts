@@ -11,6 +11,7 @@ import { previewLine } from '../src/sim/rail';
 import { decodeSave, encodeSave, fromSave, toSave, type SaveFile } from '../src/sim/save';
 import { exec, newGame, tick, type Command } from '../src/sim/sim';
 import { padRelief, type TerrainPlan } from '../src/sim/terrain';
+import type { Venture } from '../src/sim/frontier/setup';
 import type { GameState, Result, Train } from '../src/sim/types';
 import { vi } from '../src/sim/worldgen';
 
@@ -178,8 +179,8 @@ export function prepareSite(s: GameState, kind: 'mine' | 'mill', cx: number, cz:
 export interface Built { s: GameState; way: Array<{ x: number; z: number }> }
 
 /** Fresh game, bank loan drawn, contract for the Eureka line signed (construction still running). */
-export function startLine(seed = SEED, loan = 45000): Built {
-  const s = newGame(seed);
+export function startLine(seed = SEED, loan = 45000, venture?: Venture): Built {
+  const s = newGame(seed, venture);
   must(s, { type: 'borrow', amount: loan });
   const way = suggestRoute(s, s.nodes[0], claimRailhead(s))!;
   must(s, { type: 'buildLine', way });
@@ -254,8 +255,8 @@ export const countDiff = (a: ArrayLike<number>, b: ArrayLike<number>) => { let n
 
 /* ---------------------------------------------------------------- auditor */
 
-const COMMS: CommodityId[] = ['gold_ore', 'gold_conc', 'silver_ore', 'silver_conc', 'coal'];
-const zero = (): Record<CommodityId, number> => ({ gold_ore: 0, gold_conc: 0, silver_ore: 0, silver_conc: 0, coal: 0 });
+const COMMS: CommodityId[] = ['gold_ore', 'gold_conc', 'silver_ore', 'silver_conc', 'coal', 'copper_ore', 'copper_conc', 'express'];
+const zero = (): Record<CommodityId, number> => ({ gold_ore: 0, gold_conc: 0, silver_ore: 0, silver_conc: 0, coal: 0, copper_ore: 0, copper_conc: 0, express: 0 });
 export const cargoOf = (t: Train, c: CommodityId) => t.cargo[c] ?? 0;
 export const assetSales = (s: GameState) => s.finance.history.reduce((a, p) => a + (p.by.asset_sale ?? 0), 0) + (s.finance.period.by.asset_sale ?? 0);
 /** Cash the books say the company should hold. */
@@ -291,11 +292,14 @@ export class Auditor {
     // a state picked up mid-game: whatever is already unaccounted for was sold before we started watching
     for (const d of s.deposits) {
       const def = RESOURCES[d.resource];
-      this.sold[def.ore] = this.mined(d.id) - this.oreHeld(d.id);
+      // several deposits can yield the same ore, so what is sold is counted per kind and wagons only once
+      const first = s.deposits.find((q) => q.resource === d.resource)!.id === d.id;
+      this.sold[def.ore] += this.mined(d.id) - this.oreHeld(d.id) - (first ? this.wagons(def.ore) : 0);
       if (def.concentrate) {
         const made = s.mills.filter((l) => this.mineDeposit(l.mine) === d.id).reduce((a, l) => a + l.processedTotal, 0) * yieldPerTon(s, d.id);
-        this.concMade[def.concentrate] = made;
-        this.sold[def.concentrate] = made - this.concHeld(def.concentrate);
+        this.concMade[def.concentrate] += made;
+        this.sold[def.concentrate] += made;
+        if (first) this.sold[def.concentrate] -= this.concHeld(def.concentrate);
       }
       this.remaining.set(d.id, d.remaining);
     }
@@ -308,19 +312,17 @@ export class Auditor {
   private mineDeposit(mineId: number) { return this.s.mines.find((m) => m.id === mineId)?.deposit; }
   mined(depositId: number) { const d = this.s.deposits.find((q) => q.id === depositId)!; return d.actualTons - d.remaining; }
   wagons(c: CommodityId) { return this.s.trains.reduce((a, t) => a + cargoOf(t, c), 0); }
-  /** ore of a deposit that is above ground and still raw or already fed to a mill */
+  /** ore of a deposit that is off its own ground: on the stockpile or already fed to a mill (wagons are counted per kind of ore) */
   oreHeld(depositId: number) {
-    const s = this.s, d = s.deposits.find((q) => q.id === depositId)!;
+    const s = this.s;
     const mines = s.mines.filter((m) => m.deposit === depositId);
     return mines.reduce((a, m) => a + m.stock, 0)
-      + s.mills.filter((l) => mines.some((m) => m.id === l.mine)).reduce((a, l) => a + l.processedTotal, 0)
-      + this.wagons(RESOURCES[d.resource].ore);
+      + s.mills.filter((l) => mines.some((m) => m.id === l.mine)).reduce((a, l) => a + l.processedTotal, 0);
   }
   concHeld(c: CommodityId) {
     const s = this.s;
-    const dep = s.deposits.find((d) => RESOURCES[d.resource].concentrate === c);
-    if (!dep) return 0;
-    return s.mills.filter((l) => this.mineDeposit(l.mine) === dep.id).reduce((a, l) => a + l.stock, 0) + this.wagons(c);
+    const deps = s.deposits.filter((d) => RESOURCES[d.resource].concentrate === c).map((d) => d.id);
+    return s.mills.filter((l) => deps.includes(this.mineDeposit(l.mine)!)).reduce((a, l) => a + l.stock, 0) + this.wagons(c);
   }
 
   /** One audited tick. */
@@ -384,7 +386,8 @@ export class Auditor {
       this.remaining.set(d.id, d.remaining);
       const def = RESOURCES[d.resource];
       // ore out of the ground == stockpiles + milled + in wagons + sold raw
-      expect(this.mined(d.id) - this.oreHeld(d.id) - this.sold[def.ore], `${d.name} ore balance`).toBeCloseTo(0, 6);
+      const kin = s.deposits.filter((q) => q.resource === d.resource);
+      expect(kin.reduce((a, q) => a + this.mined(q.id) - this.oreHeld(q.id), 0) - this.wagons(def.ore) - this.sold[def.ore], `${def.ore} balance`).toBeCloseTo(0, 6);
       const total = s.mines.filter((m) => m.deposit === d.id).reduce((a, m) => a + m.producedTotal, 0);
       expect(total, `${d.name} produced == mined`).toBeCloseTo(this.mined(d.id), 6);
       expect(total).toBeLessThanOrEqual(d.actualTons + 1e-9);

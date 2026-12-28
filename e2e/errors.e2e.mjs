@@ -13,6 +13,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 664 
   page.on('console', (m) => { if (m.type() === 'error') logs.push(m.text()); });
   await page.goto(URL);
   await page.getByRole('button', { name: 'New Venture' }).click();
+  await page.getByRole('button', { name: 'Open the books' }).click();
   await page.waitForFunction(() => !!window.__ml?.state);
   await page.getByRole('button', { name: 'Run', exact: false }).first().click().catch(() => {});
   await page.evaluate(() => window.__ml.ui.getState().set({ speed: 1 }));

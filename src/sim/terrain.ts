@@ -164,4 +164,13 @@ export function recomputeLocks(s: GameState) {
   for (const j of s.jobs) for (const p of j.pts) lockDisc(p.x, p.z, 1.05);
   for (const m of s.mines) lockDisc(m.x, m.z, 2.3);
   for (const m of s.mills) lockDisc(m.x, m.z, 2.3);
+  const f = s.frontier;
+  for (const p of f.posts) lockDisc(p.x, p.z, 1.6);
+  for (const t of f.towns) lockDisc(t.x, t.z, 4.4);
+  for (const h of f.hideouts) if (!h.dead) lockDisc(h.x, h.z, 1.8);
+  for (const r of f.rivals) if (!r.fallen) {
+    lockDisc(r.x, r.z, 5);
+    for (const m of r.mines) lockDisc(m.x, m.z, 2.3);
+    for (const l of r.lines) if (l.done) for (const p of l.pts) lockDisc(p.x, p.z, 1.05);
+  }
 }

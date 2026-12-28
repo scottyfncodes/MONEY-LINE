@@ -1,6 +1,12 @@
 import { useEffect, useRef } from 'react';
 import { audio } from '../audio/audio';
+import { Marks, type MarkView, type Pennant } from '../render/marks';
 import { World } from '../render/world';
+import { POSTS, UNITS, rivalDef } from '../sim/frontier/config';
+import { canSee, hasSeen } from '../sim/frontier/fog';
+import { postSite } from '../sim/frontier/posts';
+import { OUTLAW, PLAYER } from '../sim/frontier/types';
+import { sideCss } from '../render/frontierKit';
 import { suggestRoute } from '../sim/autoroute';
 import { MILL, MINE, STATION, SURVEY, TIME, TRACK, fmtMoney } from '../sim/config';
 import { millSite, mineSite } from '../sim/facilities';
@@ -10,6 +16,7 @@ import { extendWay, strokeToWay } from '../sim/stroke';
 import { heightAt, isWater, planTerrainOp } from '../sim/terrain';
 import type { GameState } from '../sim/types';
 import { isPhone, useUI, type Selection } from '../store';
+import { doing, intentAt, isFighter, mine, squadOf } from './orders';
 
 const TONE = { excavate: 0xe0a34a, fill: 0x8fbf6a, grade: 0xf4ecd8, blast: 0xd9614e, clear: 0xb7d08a } as const;
 
@@ -20,6 +27,11 @@ function pickEntity(g: GameState, world: World, hit: { x: number; z: number }): 
   for (const m of g.mills) if (near(m, 2.1)) return { kind: 'mill', id: m.id };
   for (const s of g.stations) if (!s.city && near(s, 1.6)) return { kind: 'station', id: s.id };
   if (near(g.city, g.city.radius)) return { kind: 'city' };
+  const f = g.frontier, known = (o: { x: number; z: number }) => hasSeen(g, o.x, o.z);
+  for (const p of f.posts) if ((p.faction === PLAYER || known(p)) && near(p, 1.8)) return { kind: 'post', id: p.id };
+  for (const r of f.rivals) { if (!r.fallen && known(r) && near(r, 4.4)) return { kind: 'seat', id: r.id }; for (const m of r.mines) if (known(m) && near(m, 2.1)) return { kind: 'rmine', id: m.id }; }
+  for (const t of f.towns) if (known(t) && near(t, 3.6)) return { kind: 'town', id: t.id };
+  for (const h of f.hideouts) if ((h.found || h.dead) && near(h, 2.4)) return { kind: 'hideout', id: h.id };
   for (const d of g.deposits) if (d.discovered && near(d, d.radius * 0.75)) return { kind: 'deposit', id: d.id };
   let best = 1.0, edge = -1;
   for (const e of g.edges) for (let i = 0; i < e.pts.length; i += 2) { const d = Math.hypot(e.pts[i].x - hit.x, e.pts[i].z - hit.z); if (d < best) { best = d; edge = e.id; } }
@@ -35,6 +47,12 @@ export function selectionPoint(g: GameState, world: World | null, sel: Selection
     case 'mill': { const m = g.mills.find((x) => x.id === sel.id); return m ? { x: m.x, z: m.z, r: 2.2 } : null; }
     case 'station': { const m = g.stations.find((x) => x.id === sel.id); return m ? { x: m.x, z: m.z, r: 1.6 } : null; }
     case 'deposit': { const m = g.deposits.find((x) => x.id === sel.id); return m ? { x: m.x, z: m.z, r: m.radius } : null; }
+    case 'post': { const p = g.frontier.posts.find((x) => x.id === sel.id); return p ? { x: p.x, z: p.z, r: 1.6 } : null; }
+    case 'town': { const t = g.frontier.towns.find((x) => x.id === sel.id); return t ? { x: t.x, z: t.z, r: 4 } : null; }
+    case 'hideout': { const h = g.frontier.hideouts.find((x) => x.id === sel.id); return h ? { x: h.x, z: h.z, r: 2.6 } : null; }
+    case 'seat': { const r = g.frontier.rivals.find((x) => x.id === sel.id); return r ? { x: r.x, z: r.z, r: 5 } : null; }
+    case 'rmine': { const m = g.frontier.rivals.flatMap((x) => x.mines).find((x) => x.id === sel.id); return m ? { x: m.x, z: m.z, r: 2.2 } : null; }
+    case 'foe': { const u = g.frontier.units.find((x) => x.id === sel.id); return u && canSee(g, u.x, u.z) ? { x: u.x, z: u.z, r: 0.8 } : null; }
     case 'city': return { x: g.city.x, z: g.city.z, r: g.city.radius + 0.5 };
     case 'terrain': return { x: sel.x, z: sel.z, r: 0.6 };
     default: return null;
@@ -97,6 +115,7 @@ export function frameVenture(instant = false) {
 
 export function GameView() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const marksRef = useRef<HTMLCanvasElement>(null);
   const labelsRef = useRef<HTMLDivElement>(null);
   const chipRef = useRef<HTMLDivElement>(null);
   const handlesRef = useRef<HTMLDivElement>(null);
@@ -106,6 +125,8 @@ export function GameView() {
     const ui = useUI.getState;
     const world = new World(canvas, ui().game!);
     theWorld = world;
+    const marks = new Marks(marksRef.current!, world);
+    const view: MarkView = { squad: new Set(), box: null, over: null, pennants: [] };
     let game = ui().game!;
     frameVenture(true);
     let raf = 0, last = performance.now(), acc = 0, lastBump = 0, lastSave = performance.now(), labelKey = '', handleKey = '';
@@ -122,9 +143,14 @@ export function GameView() {
         labels.set(key, { el, x, z, lift });
       };
       add('city', game.city.name, 'city', game.city.x, game.city.z, 2.2);
+      const f = game.frontier;
+      for (const t of f.towns) if (hasSeen(game, t.x, t.z)) { add('t' + t.id, t.name, 'town', t.x, t.z, 2.4); if (t.holder != null) labels.get('t' + t.id)!.el.style.setProperty('--side', sideCss(t.holder)); }
+      for (const r of f.rivals) if (!r.fallen && hasSeen(game, r.x, r.z)) { add('q' + r.id, rivalDef(r.id).seat, 'seat', r.x, r.z, 4.6); labels.get('q' + r.id)!.el.style.setProperty('--side', sideCss(r.id)); }
+      for (const h of f.hideouts) if (h.found && !h.dead) { add('h' + h.id, h.name, 'hideout', h.x, h.z, 2.7); labels.get('h' + h.id)!.el.style.setProperty('--side', sideCss(OUTLAW)); }
+      for (const p of f.posts) if (p.faction === PLAYER) add('p' + p.id, p.name, 'station', p.x, p.z, 3.3);
       for (const s of game.stations) if (!s.city) add('st' + s.id, s.name, 'station', s.x, s.z, 1.3);
       for (const d of game.deposits) {
-        if (d.discovered) add('d' + d.id, d.name, `deposit ${d.resource}${d.owned ? ' owned' : ''}`, d.x, d.z, 2.3);
+        if (d.discovered) { add('d' + d.id, d.name, `deposit ${d.resource}${d.owned ? ' owned' : ''}`, d.x, d.z, 2.3); if (d.holder != null) labels.get('d' + d.id)!.el.style.setProperty('--side', sideCss(d.holder)); }
         else if (d.rumor) add('r' + d.id, 'Rumoured silver', 'rumour', d.rumor.x, d.rumor.z, 1.5);
       }
     };
@@ -148,6 +174,9 @@ export function GameView() {
       }
     };
 
+    let wireId = Date.now();
+    /** How loud something at a place is from where the player is looking, 0..1. */
+    const earshot = (x: number, z: number) => Math.max(0, 1 - (Math.hypot(x - world.cam.x, z - world.cam.z) + world.cam.dist * 0.5) / 95);
     const drainEvents = () => {
       for (const e of game.events) {
         if (e.type === 'blast') { world.burst('blast', e.x, e.z); audio.play('explosion', 0.55, 0.9 + Math.random() * 0.2); }
@@ -161,6 +190,18 @@ export function GameView() {
           const plate = document.createElement('div'); plate.className = 'paidplate'; plate.textContent = `+ ${fmtMoney(e.amount)}`; plate.setAttribute('role', 'status');
           document.querySelector('.game')?.appendChild(plate); setTimeout(() => plate.remove(), 4600);
         }
+        else if (e.type === 'shot') { if (canSee(game, e.x, e.z) || canSee(game, e.tx, e.tz)) { world.frontier.shot(e.x, e.z, e.tx, e.tz, e.heavy); audio.shot(earshot(e.x, e.z) * 0.5, e.heavy); } }
+        else if (e.type === 'fell') { if (canSee(game, e.x, e.z)) world.frontier.fell(e.x, e.z, e.faction); }
+        else if (e.type === 'wreck') { if (canSee(game, e.x, e.z)) { world.burst('wreck', e.x, e.z); audio.play('explosion', 0.25 + 0.5 * earshot(e.x, e.z), 0.7 + Math.random() * 0.2); } }
+        else if (e.type === 'alarm') {
+          const at = { x: e.x, z: e.z };
+          world.ping(e.x, e.z);
+          ui().toast(e.grave ? 'bad' : 'info', e.text, { label: 'Go', run: () => theWorld?.focus(at.x, at.z, 40) });
+          ui().set({ alarmAt: at }); rung ||= e.grave;
+          if (e.grave) { audio.bell(); if (ui().speed > 1) ui().set({ speed: 1 }); } else audio.telegraph(0.08);
+        }
+        else if (e.type === 'wire') { const day = game.day, from = e.from, text = e.text; useUI.setState((s) => ({ wires: [...s.wires.slice(-2), { id: ++wireId, from, text, day }] })); audio.telegraph(); }
+        else if (e.type === 'outcome') { ui().set({ speed: 0 }); audio.bell(0.3); }
         else if (e.type === 'built') { world.burst('build', e.x, e.z); audio.play('thud', 0.5); }
         else if (e.type === 'depart') audio.whistle(0.16);
         else if (e.type === 'arrive') audio.play('whoosh', 0.3);
@@ -169,15 +210,18 @@ export function GameView() {
       }
       game.events.length = 0;
     };
+    let rung = false;
     let lastNote = game.notes.length ? game.notes[game.notes.length - 1].id : 0;
     const surfaceNotes = () => {
-      for (const n of game.notes) if (n.id > lastNote) { lastNote = n.id; if (!n.text.startsWith('First shipment') ) ui().toast(n.kind, n.text); }
+      // an alarm has already said it, with a way to go and look; the ledger keeps the long version
+      const told = rung; rung = false;
+      for (const n of game.notes) if (n.id > lastNote) { lastNote = n.id; if (!(told && n.kind === 'bad') && !n.text.startsWith('First shipment') && !n.text.startsWith('Telegram from')) ui().toast(n.kind, n.text); }
     };
 
     const frame = (now: number) => {
       raf = requestAnimationFrame(frame);
       const st = ui();
-      if (st.game && st.game !== game) { game = st.game; world.setState(game); labelKey = ''; handleKey = ''; lastNote = game.notes.length ? game.notes[game.notes.length - 1].id : 0; frameVenture(true); }
+      if (st.game && st.game !== game) { game = st.game; world.setState(game); view.squad = new Set(); view.pennants = []; labelKey = ''; handleKey = ''; lastNote = game.notes.length ? game.notes[game.notes.length - 1].id : 0; frameVenture(true); }
       const dt = Math.min(0.1, (now - last) / 1000); last = now;
       const mul = game.finance.receivership ? 0 : TIME.speeds[st.speed];
       acc += (dt * mul * TIME.ticksPerDay) / TIME.secondsPerDay;
@@ -197,24 +241,29 @@ export function GameView() {
       world.setPreview({
         route: st.tool === 'rail' && st.line && st.way.length >= 2 ? { pts: st.line.plan.pts, valid: !st.line.error, way: st.way } : st.tool === 'rail' && st.way.length === 1 ? { pts: [], valid: true, way: st.way } : null,
         brush: st.tool === 'terrain' && hover ? { x: hover.x, z: hover.z, radius: st.brush, color: TONE[st.terrainTool] } : null,
-        ghost: st.tool === 'build' && hover && st.buildKind !== 'platform' ? { x: Math.round(hover.x), z: Math.round(hover.z), half: 1.5, ok: (st.buildKind === 'mine' ? mineSite(game, Math.round(hover.x), Math.round(hover.z)).error : millSite(game, Math.round(hover.x), Math.round(hover.z)).error) == null } : null,
+        ghost: st.tool === 'guard' && st.postKind && hover ? { x: Math.round(hover.x), z: Math.round(hover.z), half: 1, ok: postSite(game, Math.round(hover.x), Math.round(hover.z)) == null } : st.tool === 'build' && hover && st.buildKind !== 'platform' ? { x: Math.round(hover.x), z: Math.round(hover.z), half: 1.5, ok: (st.buildKind === 'mine' ? mineSite(game, Math.round(hover.x), Math.round(hover.z)).error : millSite(game, Math.round(hover.x), Math.round(hover.z)).error) == null } : null,
         target: st.tool === 'rail' && !st.lifting && !game.stats.reachedClaim && ownClaim(game) ? { x: ownClaim(game)!.x, z: ownClaim(game)!.z, r: CLAIM_RING } : null,
-        ring: st.tool === 'survey' && hover ? { x: hover.x, z: hover.z, r: SURVEY.prospectRadius, color: 0xf0c84a } : st.tool === 'build' && st.buildKind === 'platform' && hover ? { x: hover.x, z: hover.z, r: STATION.serviceRadius, color: 0xf4ecd8 } : null,
+        ring: st.tool === 'guard' && st.postKind && hover ? { x: hover.x, z: hover.z, r: POSTS[st.postKind].range || POSTS[st.postKind].sight, color: 0xf4ecd8 } : st.tool === 'survey' && hover ? { x: hover.x, z: hover.z, r: SURVEY.prospectRadius, color: 0xf0c84a } : st.tool === 'build' && st.buildKind === 'platform' && hover ? { x: hover.x, z: hover.z, r: STATION.serviceRadius, color: 0xf4ecd8 } : null,
         select: sel,
       });
       world.frame(Math.min(1, acc), dt);
+      // riders who fell drop off the party without being asked
+      if (st.squad.length) { const live = squadOf(game, st.squad); if (live.length !== st.squad.length) st.set({ squad: live.map((u) => u.id) }); }
+      if (st.squad.length !== view.squad.size || st.squad.some((id) => !view.squad.has(id))) view.squad = new Set(st.squad);
+      view.pennants = view.pennants.filter((p: Pennant) => world.now() - p.at < 0.6);
+      marks.draw(game, view);
 
       // exhaust beat for the nearest moving engine
       for (const t of game.trains) if (t.trip) { const p = world.trainPos(t.id); if (p) { const near = Math.max(0, 1 - (Math.hypot(p.x - world.cam.x, p.z - world.cam.z) + world.cam.dist * 0.6) / 60); audio.chuff(now / 1000, t.speed * mul, near); break; } }
 
       // map labels
-      const lk = `${game.rev.structures}|${game.stations.length}|${game.deposits.map((d) => (d.discovered ? 1 : 0) + (d.owned ? 2 : 0)).join('')}`;
+      const lk = `${game.rev.structures}|${game.stations.length}|${game.deposits.map((d) => (d.discovered ? 1 : 0) + (d.owned ? 2 : 0) + (d.holder ?? 0) * 4).join('')}|${game.frontier.fogRev}|${game.frontier.posts.length}`;
       if (lk !== labelKey) { labelKey = lk; rebuildLabels(); }
-      const far = world.cam.dist > 95;
+      const far = world.cam.dist > 95, afar = world.cam.dist > 200;
       for (const l of labels.values()) {
         const p = world.project(l.x, l.z, l.lift);
         l.el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) translate(-50%, -100%)`;
-        l.el.style.opacity = p.visible && !(far && l.el.classList.contains('station')) ? '1' : '0';
+        l.el.style.opacity = p.visible && !(far && l.el.classList.contains('station')) && !(afar && (l.el.classList.contains('deposit') || l.el.classList.contains('hideout'))) ? '1' : '0';
       }
       const end = st.way[st.way.length - 1];
       const hk = st.tool !== 'rail' || st.lifting ? '' : `${st.way.length}|${st.drawing}|${game.rev.track}|${game.edges.length}|${end ? `${end.x},${end.z}` : ''}|${st.line?.end ? 1 : 0}|${game.stats.reachedClaim}`;
@@ -237,6 +286,8 @@ export function GameView() {
       way: number; kept: boolean; paint: boolean;
       /** a line is being drawn: the waypoints it grows from, the line as it was, and the stroke so far */
       draw: XZ[] | null; before: XZ[]; undo: XZ[][]; stroke: XZ[]; atClaim: boolean;
+      /** a rectangle is being drawn around riders */
+      box: boolean;
     }
     let down: Press | null = null;
     let pinch = 0, pinchAngle = 0;
@@ -284,9 +335,18 @@ export function GameView() {
 
     const updateHover = (x: number, y: number) => {
       const st = ui();
-      hover = world.pick(x, y);
+      hover = world.pick(x, y); view.over = null;
       moveChip(x, y);
       if (!hover) return setChip(null);
+      if (st.tool === 'guard') {
+        if (st.postKind) { const px = Math.round(hover.x), pz = Math.round(hover.z), why = postSite(game, px, pz); return setChip(why ?? `${POSTS[st.postKind].name} · ${fmtMoney(POSTS[st.postKind].cost)}`, why ? 'bad' : 'ok'); }
+        const u = ownAt(x, y, false);
+        if (u) return setChip(`${u.name}, ${UNITS[u.kind].name.toLowerCase()} · ${doing(game, u)}`, 'info');
+        const it = intent(x, y, false);
+        if (!it) return setChip(mine(game).length ? 'Click a rider, or drag a box around several' : null, 'info');
+        if (it.tone !== 'march' || it.cmds.some((c) => c.type === 'order' && c.order === 'ride')) view.over = { x: it.at.x, z: it.at.z, r: it.at.r, hostile: it.tone === 'attack' };
+        return setChip(`Right-click: ${it.label.toLowerCase()}`, it.tone === 'attack' ? 'bad' : 'ok');
+      }
       if (st.tool === 'terrain') {
         const plan = planTerrainOp(game, { tool: st.terrainTool, x: hover.x, z: hover.z, radius: st.brush, target: gradeTarget ?? heightAt(game, hover.x, hover.z) });
         if (plan.changed === 0 && plan.cleared === 0) setChip(plan.blockedByRock ? 'Bedrock — blast it' : plan.blockedByLock ? 'Protected ground' : 'Nothing to move', 'bad');
@@ -311,9 +371,51 @@ export function GameView() {
       if (!r.ok && down && !down.moved) st.toast('bad', r.error ?? '');
     };
 
+    // ── the company guard ──
+    const local = (x: number, y: number) => { const rc = canvas.getBoundingClientRect(); return { x: x - rc.left, y: y - rc.top }; };
+    const ownAt = (x: number, y: number, touch: boolean) => { const p = local(x, y); return marks.unitAt(game, p.x, p.y, touch ? 28 : 18, (u) => u.faction === PLAYER); };
+    const intent = (x: number, y: number, touch: boolean) => { const hit = world.pick(x, y), p = local(x, y); return hit ? intentAt(game, world, marks, squadOf(game, ui().squad), hit, p.x, p.y, touch) : null; };
+    const orderAt = (x: number, y: number, touch: boolean) => {
+      const it = intent(x, y, touch); if (!it) return;
+      void audio.unlock();
+      let ok = false;
+      it.cmds.forEach((c, i) => { if (ui().run(c, i > 0).ok) ok = true; });
+      if (ok) { view.pennants.push({ x: it.at.x, z: it.at.z, tone: it.tone, at: world.now() }); try { if (touch) navigator.vibrate?.(8); } catch { /* no haptics */ } }
+    };
+    const boxPick = (b: { x0: number; y0: number; x1: number; y1: number }, add: boolean) => {
+      const [x0, x1] = [Math.min(b.x0, b.x1), Math.max(b.x0, b.x1)], [y0, y1] = [Math.min(b.y0, b.y1), Math.max(b.y0, b.y1)];
+      const all = mine(game).filter((u) => { if (u.aboard != null) return false; const at = world.frontier.spot(u), p = world.project(at.x, at.z, 0.5); return p.visible && p.x >= x0 - 6 && p.x <= x1 + 6 && p.y >= y0 - 6 && p.y <= y1 + 18; });
+      // a sweep over a mixed crowd means the riders, not the men with shovels among them
+      const some = all.some((u) => isFighter(u.kind)) ? all.filter((u) => u.kind !== 'gang') : all;
+      ui().muster([...new Set([...(add ? ui().squad : []), ...some.map((u) => u.id)])]);
+      if (some.length) audio.play('click', 0.35, 1.15);
+    };
+    const guardClick = (x: number, y: number, touch: boolean, add: boolean) => {
+      const st = ui(); void audio.unlock();
+      if (st.postKind) {
+        const hit = world.pick(x, y); if (!hit) return;
+        if (st.run({ type: 'post', kind: st.postKind, x: hit.x, z: hit.z }).ok && !add) { st.set({ postKind: null }); setChip(null); }
+        return;
+      }
+      const u = ownAt(x, y, touch);
+      if (u) {
+        const has = st.squad.includes(u.id);
+        // a second tap on the only one picked lets them go; shift, or a tap on another rider while a party is out, adds
+        st.muster(add ? (has ? st.squad.filter((i) => i !== u.id) : [...st.squad, u.id]) : has && st.squad.length === 1 ? [] : [u.id]);
+        audio.play('click', 0.35, 1.15); return;
+      }
+      if (touch && st.squad.length) return orderAt(x, y, true);
+      if (!add) st.muster([]);
+    };
+
     const click = (x: number, y: number, touch: boolean) => {
       const st = ui(); const hit = world.pick(x, y); if (!hit) return;
       void audio.unlock();
+      if (st.tool === 'inspect') {
+        const u = ownAt(x, y, touch); if (u) { st.muster([u.id]); audio.play('click', 0.35, 1.15); return; }
+        const p = local(x, y), foe = marks.unitAt(game, p.x, p.y, touch ? 24 : 14, (q) => q.faction !== PLAYER);
+        if (foe) { st.set({ selection: { kind: 'foe', id: foe.id }, panelOpen: true }); audio.play('click', 0.3); return; }
+      }
       if (st.tool === 'survey') { st.run({ type: 'prospect', x: hit.x, z: hit.z }); return; }
       if (st.tool === 'build') {
         const r = st.run({ type: st.buildKind, x: hit.x, z: hit.z });
@@ -376,7 +478,7 @@ export function GameView() {
       const draw = e.button === 0 && !keys.has(' ') ? drawBase(e.clientX, e.clientY, touch) : null;
       const way = e.button === 0 && !draw ? waypointAt(e.clientX, e.clientY, touch) : -1;
       const paintMode = e.button === 0 && st.tool === 'terrain' && !touch && !keys.has(' ');
-      down = { x: e.clientX, y: e.clientY, button: e.button, moved: false, touch, way, kept: false, paint: paintMode, lastPaint: 0, draw, before: st.way, undo: st.wayUndo, stroke: [], atClaim: false };
+      down = { x: e.clientX, y: e.clientY, button: e.button, moved: false, touch, way, kept: false, paint: paintMode, lastPaint: 0, draw, before: st.way, undo: st.wayUndo, stroke: [], atClaim: false, box: e.button === 0 && !touch && st.tool === 'guard' && !st.postKind && !keys.has(' ') };
       gradeTarget = null;
       if (paintMode) { void audio.unlock(); paint(e.clientX, e.clientY); down.lastPaint = performance.now(); }
     };
@@ -395,6 +497,7 @@ export function GameView() {
       const dx = e.clientX - down.x, dy = e.clientY - down.y;
       if (!down.moved && Math.hypot(dx, dy) > (down.touch ? 8 : 5)) down.moved = true;
       if (!down.moved) return;
+      if (down.box) { const rc = canvas.getBoundingClientRect(); view.box = { x0: down.x - rc.left, y0: down.y - rc.top, x1: e.clientX - rc.left, y1: e.clientY - rc.top }; setChip(null); return; }
       if (down.draw) {
         const st = ui();
         if (!st.drawing) { void audio.unlock(); st.set({ drawing: true }); }
@@ -433,14 +536,24 @@ export function GameView() {
         return;
       }
       down = null;
+      if (d.box && d.moved) { const b = view.box; view.box = null; if (b && e.type !== 'pointercancel') boxPick(b, e.shiftKey); return; }
+      if (d.button === 2 && !d.moved && e.type !== 'pointercancel') {
+        const st = ui(); if (st.postKind) { st.set({ postKind: null }); setChip(null); } else if (st.squad.length) orderAt(e.clientX, e.clientY, false);
+        return;
+      }
       if (d.way >= 0 && d.moved) { const hit = world.pick(e.clientX, e.clientY); const st = ui(); if (hit) { const way = st.way.slice(); const snap = d.way === 0 ? findSnap(game, hit.x, hit.z) : null; way[d.way] = snap ? { x: snap.x, z: snap.z } : hit; st.setWay(way); } return; }
       if (d.paint) { ui().bump(); return; }
       if (!d.moved && d.button === 0 && e.type !== 'pointercancel') {
         if (ui().tool === 'terrain') { void audio.unlock(); paint(e.clientX, e.clientY); return; }
-        click(e.clientX, e.clientY, d.touch);
+        if (ui().tool === 'guard') guardClick(e.clientX, e.clientY, d.touch, e.shiftKey);
+        else click(e.clientX, e.clientY, d.touch);
       }
     };
     const onDbl = (e: MouseEvent) => {
+      if (ui().tool === 'guard') {
+        const u = ownAt(e.clientX, e.clientY, false); if (!u) return;
+        const seen = marks.tokens.map((t) => t.id); ui().muster(mine(game).filter((q) => q.kind === u.kind && seen.includes(q.id)).map((q) => q.id)); return;
+      }
       const i = waypointAt(e.clientX, e.clientY, false); const st = ui();
       if (i > 0 && i < st.way.length - 1) { const way = st.way.slice(); way.splice(i, 1); st.keepWay(); st.setWay(way); }
     };
@@ -451,9 +564,16 @@ export function GameView() {
       if (e.type === 'keydown') {
         keys.add(k);
         const st = ui();
-        if (k === 'escape') { if (st.way.length) { st.setWay([]); st.set({ drawing: false }); down = null; } else st.setTool('inspect'); st.set({ selection: null, panelOpen: false, menu: false, help: false }); }
+        if (k === 'escape') { if (st.postKind) { st.set({ postKind: null }); return; } if (st.squad.length) { st.muster([]); return; } if (st.way.length) { st.setWay([]); st.set({ drawing: false }); down = null; } else st.setTool('inspect'); st.set({ selection: null, panelOpen: false, menu: false, help: false }); }
         if (k === ' ') { e.preventDefault(); st.set({ speed: st.speed === 0 ? 1 : 0 }); }
         if (k === '1' || k === '2' || k === '3') st.set({ speed: Number(k) });
+        const n = /^Digit([4-9])$/.exec(e.code)?.[1];
+        if (n && game.frontier.mode === 'war') {
+          if (e.shiftKey) { if (st.squad.length) { st.set({ parties: { ...st.parties, [n]: st.squad } }); st.toast('info', `Party ${n} is ${st.squad.length} strong. Press ${n} to call it.`); } }
+          else { const p = squadOf(game, st.parties[Number(n)] ?? []); if (p.length) { if (st.squad.length === p.length && p.every((u) => st.squad.includes(u.id))) world.focus(p[0].x, p[0].z); st.muster(p.map((u) => u.id)); } }
+        }
+        if (k === 'f') { const all = mine(game).filter((u) => isFighter(u.kind)); if (all.length) st.muster(all.map((u) => u.id)); }
+        if (k === '.' && st.alarmAt) world.focus(st.alarmAt.x, st.alarmAt.z, 40);
       } else keys.delete(k);
     };
     const onResize = () => world.resize();
@@ -461,7 +581,7 @@ export function GameView() {
     const noMenu = (e: Event) => e.preventDefault();
 
     canvas.addEventListener('pointerdown', onDown); canvas.addEventListener('pointermove', onMove); canvas.addEventListener('pointerup', onUp); canvas.addEventListener('pointercancel', onUp);
-    canvas.addEventListener('pointerleave', () => { hover = null; setChip(null); });
+    canvas.addEventListener('pointerleave', () => { hover = null; view.over = null; setChip(null); });
     canvas.addEventListener('dblclick', onDbl); canvas.addEventListener('wheel', onWheel, { passive: false }); canvas.addEventListener('contextmenu', noMenu);
     window.addEventListener('keydown', onKey); window.addEventListener('keyup', onKey); window.addEventListener('resize', onResize);
     document.addEventListener('visibilitychange', onHide);
@@ -469,9 +589,10 @@ export function GameView() {
 
     // test and automation hook: real state, real commands, real screen coordinates
     (window as unknown as Record<string, unknown>).__ml = {
-      get state() { return game; }, world, ui: useUI,
+      get state() { return game; }, world, marks, ui: useUI,
       screenOf: (x: number, z: number) => { const r = canvas.getBoundingClientRect(); const p = world.project(x, z); return { x: p.x + r.left, y: p.y + r.top, visible: p.visible }; },
       /** nearest buildable site for a mine or mill around a point, or null */
+      postSite,
       findSite: (kind: 'mine' | 'mill', x: number, z: number, reach = 6) => {
         let best: { x: number; z: number } | null = null, bd = Infinity;
         for (let dz = -reach; dz <= reach; dz++) for (let dx = -reach; dx <= reach; dx++) {
@@ -513,6 +634,7 @@ export function GameView() {
   return (
     <div className="stage">
       <canvas ref={canvasRef} className="world" aria-label="The valley: terrain, railroad and works" />
+      <canvas ref={marksRef} className="marks" aria-hidden="true" />
       <div ref={labelsRef} className="maplabels" aria-hidden="true" />
       <div ref={handlesRef} className="handles" aria-hidden="true" />
       <div ref={chipRef} className="chip" aria-hidden="true" />

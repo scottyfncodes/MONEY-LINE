@@ -100,7 +100,13 @@ describe('construction affordability: no money, no change', () => {
 
   for (const u of UPGRADES) {
     it(`improvement: ${u.name}`, () => {
-      refusesThenCharges(() => world.mill(), () => ({ type: 'upgrade', id: u.id }), () => u.cost);
+      const make = () => {
+        const s = world.mill();
+        if (u.group === 'Company guard') s.frontier.mode = 'war'; // rifles are sold to companies with a guard
+        if (u.requires) s.upgrades[u.requires] = true;
+        return s;
+      };
+      refusesThenCharges(make, () => ({ type: 'upgrade', id: u.id }), () => u.cost);
     });
   }
 

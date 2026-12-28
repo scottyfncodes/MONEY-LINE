@@ -5,29 +5,37 @@ import { buyClaim, prospect, sellClaim, survey } from './geology';
 import { tickObjectives } from './objectives';
 import { buildPlatform, demolishEdge, startConstruction, stationById, tickConstruction } from './rail';
 import type { RouteOptions } from './route';
-import { applyTerrainOp, type TerrainOp } from './terrain';
+import { applyTerrainOp, recomputeLocks, type TerrainOp } from './terrain';
 import { assignService, buyLoco, buyWagons, sellTrain, sellWagons, setWagons, tickTrains } from './trains';
 import type { GameState, Result } from './types';
 import { fail, ok } from './types';
 import { generateWorld } from './worldgen';
+import { dailyFrontier, execFrontier, openFrontier, tickFrontier, type FrontierCommand } from './frontier';
+import { rivalDef } from './frontier/config';
+import { peaceful, type Venture } from './frontier/setup';
 
-export function newGame(seed: number): GameState {
-  const s = generateWorld(seed);
+export function newGame(seed: number, venture: Venture = peaceful): GameState {
+  const s = generateWorld(seed, venture);
+  openFrontier(s);
+  recomputeLocks(s);
   note(s, 'info', 'Prosperity, spring of 1890. One engine, four hoppers, a gold claim in the Sawtooth, and a banker willing to listen.');
+  if (s.frontier.rivals.length) note(s, 'warn', `${s.frontier.rivals.map((r) => `${rivalDef(r.id).baron} of ${rivalDef(r.id).company}`).join(' and ')} ${s.frontier.rivals.length > 1 ? 'mean' : 'means'} to have this valley first.`);
   return s;
 }
 
 /** Advance the simulation by one fixed tick. All money, ore and movement changes happen here or in a command. */
 export function tick(s: GameState) {
-  if (s.finance.receivership) return;
+  if (s.finance.receivership || (s.frontier.outcome && !s.frontier.outcome.seen)) return;
   const dt = 1 / TIME.ticksPerDay;
   s.tick++;
   tickConstruction(s, dt);
   tickWorks(s, dt);
   tickTrains(s, dt);
+  tickFrontier(s, dt);
   if (s.tick % TIME.ticksPerDay === 0) {
     s.day++;
     chargeDailyOps(s);
+    dailyFrontier(s);
     closeDay(s);
   }
   tickObjectives(s);
@@ -42,6 +50,8 @@ export function buyUpgrade(s: GameState, id: UpgradeId): Result {
   if (s.upgrades[id]) return fail('Already installed.');
   if (id === 'steam_drills' && !s.mines.length) return fail('There is no mine to equip yet.');
   if (id === 'second_battery' && !s.mills.length) return fail('There is no mill to extend yet.');
+  if (u.group === 'Company guard' && s.frontier.mode !== 'war') return fail('There is no guard to equip.');
+  if (u.requires && !s.upgrades[u.requires]) return fail(`Needs ${UPGRADES.find((x) => x.id === u.requires)!.name.toLowerCase()} first.`);
   if (!canAfford(s, u.cost)) return fail(shortfall(s, u.cost));
   spend(s, u.cost, 'equipment');
   s.upgrades[id] = true;
@@ -64,7 +74,8 @@ export type Command =
   | { type: 'buyLoco'; loco: string } | { type: 'sellTrain'; train: number }
   | { type: 'buyWagons' } | { type: 'sellWagons' }
   | { type: 'assign'; train: number; station: number | null } | { type: 'setWagons'; train: number; wagons: number }
-  | { type: 'shipRaw'; station: number; value: boolean };
+  | { type: 'shipRaw'; station: number; value: boolean }
+  | FrontierCommand;
 
 /** The single entry point for player actions. Every command validates, charges and reports; none can spend what is not there. */
 export function exec(s: GameState, c: Command): Result<unknown> {
@@ -92,6 +103,7 @@ export function exec(s: GameState, c: Command): Result<unknown> {
     case 'assign': return assignService(s, c.train, c.station);
     case 'setWagons': return setWagons(s, c.train, c.wagons);
     case 'shipRaw': { const st = stationById(s, c.station); if (!st) return fail('No such platform.'); st.shipRaw = c.value; return ok(); }
+    default: return execFrontier(s, c);
   }
 }
 

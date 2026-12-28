@@ -3,6 +3,8 @@ import { canAfford, earn, note, shortfall, spend } from './economy';
 import { distToNetwork } from './rail';
 import type { Deposit, GameState, Result } from './types';
 import { fail, ok } from './types';
+import { rivalDef } from './frontier/config';
+import { hasSeen } from './frontier/fog';
 
 export const SURVEY_NAMES = ['Surface showing', 'Preliminary survey', 'Test pits', 'Core drilling'];
 export const depositById = (s: GameState, id: number) => s.deposits.find((d) => d.id === id);
@@ -28,6 +30,7 @@ export function surveyCost(s: GameState, d: Deposit): number | null {
 
 /** Send prospectors over an area. What they find is fixed by the world seed. */
 export function prospect(s: GameState, x: number, z: number): Result<Deposit[]> {
+  if (!hasSeen(s, x, z)) return fail('Nobody has scouted that ground. Prospectors will not walk into the blank part of the map.');
   if (!canAfford(s, SURVEY.prospectCost)) return fail(shortfall(s, SURVEY.prospectCost));
   spend(s, SURVEY.prospectCost, 'survey');
   const found: Deposit[] = [];
@@ -74,6 +77,7 @@ export function buyClaim(s: GameState, depositId: number): Result {
   const d = depositById(s, depositId);
   if (!d || !d.discovered) return fail('No known deposit there.');
   if (d.owned) return fail('The company already holds this claim.');
+  if (d.holder != null) return fail(`${rivalDef(d.holder).company} holds the ${d.name}. It is not for sale; the company is.`);
   const p = claimPrice(s, d);
   if (!canAfford(s, p)) return fail(shortfall(s, p));
   spend(s, p, 'claims');

@@ -4,6 +4,7 @@ import { useUI } from './store';
 import { App } from './ui/App';
 import { ErrorReporter, installErrorHandlers, showErrorDialog } from './ui/errors';
 import './ui/styles.css';
+import './ui/frontier.css';
 
 // Installed before anything else runs, so a failure during start-up is caught too.
 export const errors = new ErrorReporter({

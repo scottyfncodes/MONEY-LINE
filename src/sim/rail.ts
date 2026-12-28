@@ -5,6 +5,10 @@ import { markDirty, recomputeLocks } from './terrain';
 import type { ConstructionJob, GameState, RailEdge, RailNode, Result, RoutePlan, Station, TrackPoint } from './types';
 import { K_BRIDGE, K_TUNNEL, fail, ok } from './types';
 import { ci, quant, vi } from './worldgen';
+import { gangAt } from './frontier';
+import { rivalDef } from './frontier/config';
+import { hasSeen } from './frontier/fog';
+import { townNear } from './frontier/towns';
 
 const N = WORLD.size;
 export const nodeById = (s: GameState, id: number) => s.nodes.find((n) => n.id === id);
@@ -56,6 +60,7 @@ export function splitEdge(s: GameState, edgeId: number, index: number): number {
   const e1 = makeEdge(s, e.a, node.id, e.pts.slice(0, index + 1));
   const e2 = makeEdge(s, node.id, e.b, e.pts.slice(index));
   e1.builtDay = e2.builtDay = e.builtDay;
+  if (e.cut) { if (e.cut.i <= index) e1.cut = { ...e.cut }; else e2.cut = { i: e.cut.i - index, fix: e.cut.fix }; }
   s.edges.splice(s.edges.indexOf(e), 1, e1, e2);
   for (const t of s.trains) if (t.trip) {
     const k = t.trip.edges.indexOf(edgeId);
@@ -66,6 +71,13 @@ export function splitEdge(s: GameState, edgeId: number, index: number): number {
 }
 
 export interface LinePreview { plan: RoutePlan; start: Snap | null; end: Snap | null; error: string | null }
+
+/** The settlement whose main street a line would run down, if any. */
+function townInTheWay(s: GameState, pts: TrackPoint[]): string | null {
+  for (const t of s.frontier.towns) if (pts.some((p) => Math.hypot(p.x - t.x, p.z - t.z) < 3)) return t.name;
+  for (const r of s.frontier.rivals) if (!r.fallen && pts.some((p) => Math.hypot(p.x - r.x, p.z - r.z) < 5)) return rivalDef(r.id).seat;
+  return null;
+}
 
 /** Price a proposed line through the player's waypoints, joined to existing track where it touches it. */
 export function previewLine(s: GameState, way: Array<{ x: number; z: number }>, opt: Partial<RouteOptions> = {}): LinePreview {
@@ -82,6 +94,8 @@ export function previewLine(s: GameState, way: Array<{ x: number; z: number }>, 
   else if (sameSpot) error = 'The line ends where it starts.';
   else if (!plan.valid) error = plan.errors[0];
   else if (plan.pts.some((p) => [...s.mines, ...s.mills].some((m) => Math.hypot(m.x - p.x, m.z - p.z) < 2.4))) error = 'The line runs through a works. Route it around the buildings.';
+  else if (townInTheWay(s, plan.pts)) error = `The line runs through the middle of ${townInTheWay(s, plan.pts)}. Bring it alongside instead.`;
+  else if (s.frontier.mode === 'war' && plan.pts.some((p) => !hasSeen(s, p.x, p.z))) error = 'The line crosses country nobody has seen. Send a scout ahead of it.';
   else if (s.jobs.length >= 2) error = 'Both track gangs are already at work. Wait for a line to finish.';
   return { plan, start, end: sameSpot ? null : end, error };
 }
@@ -111,7 +125,7 @@ export function startConstruction(s: GameState, way: Array<{ x: number; z: numbe
 }
 
 /** Shape the ground to the formation at one track point: this is what leaves cuts and embankments in the landscape. */
-function earthworkAt(s: GameState, p: TrackPoint) {
+export function earthworkAt(s: GameState, p: TrackPoint, keepOff = false) {
   const cx = Math.floor(p.x), cz = Math.floor(p.z);
   if (p.k !== K_TUNNEL) {
     for (let z = cz - 1; z <= cz + 1; z++) for (let x = cx - 1; x <= cx + 1; x++) {
@@ -132,6 +146,7 @@ function earthworkAt(s: GameState, p: TrackPoint) {
       }
       if (wet) continue;
       const i = vi(vx, vz);
+      if (keepOff && s.locked[i]) continue; // somebody else's works: grade around them
       const h = s.height[i];
       const slack = d <= flat ? 0 : (d - flat) * run;
       const nh = quant(Math.min(Math.max(h, p.h - slack), p.h + slack));
@@ -158,7 +173,7 @@ export function tickConstruction(s: GameState, dtDays: number) {
     let idx = job.applied + 1;
     if (idx >= job.pts.length) idx = job.pts.length - 1;
     const k = job.pts[idx].k;
-    const rate = base * (k === K_BRIDGE ? 0.45 : k === K_TUNNEL ? 0.22 : 1);
+    const rate = base * (gangAt(s, job.pts[idx].x, job.pts[idx].z) ? 1.5 : 1) * (k === K_BRIDGE ? 0.45 : k === K_TUNNEL ? 0.22 : 1);
     job.progress = Math.min(job.length, job.progress + rate * dtDays);
     while (job.applied + 1 < job.pts.length && job.cum[job.applied + 1] <= job.progress + 1e-6) {
       job.applied++;
@@ -216,7 +231,7 @@ export function distToNetwork(s: GameState, x: number, z: number): number {
 
 export interface PathStep { edge: number; forward: boolean }
 /** Shortest path over built track (Dijkstra). `avoid` holds edge ids already reserved by other trains. */
-export function findPath(s: GameState, from: number, to: number, avoid?: Set<number>): { steps: PathStep[]; length: number } | null {
+export function findPath(s: GameState, from: number, to: number, avoid?: Set<number>, throughCuts = false): { steps: PathStep[]; length: number } | null {
   if (from === to) return { steps: [], length: 0 };
   const dist = new Map<number, number>([[from, 0]]);
   const prev = new Map<number, { node: number; step: PathStep }>();
@@ -227,7 +242,7 @@ export function findPath(s: GameState, from: number, to: number, avoid?: Set<num
     open.delete(u);
     if (u === to) break;
     for (const e of s.edges) {
-      if (avoid?.has(e.id)) continue;
+      if (avoid?.has(e.id) || (e.cut && !throughCuts)) continue;
       const fwd = e.a === u, back = e.b === u;
       if (!fwd && !back) continue;
       const v = fwd ? e.b : e.a;
@@ -289,12 +304,15 @@ export function buildPlatform(s: GameState, x: number, z: number): Result<Statio
   let name = `Milepost ${Math.round(Math.hypot(snap.x - s.city.x, snap.z - s.city.z) * 0.0186 * 10) / 10}`;
   let bd = 12;
   for (const d of s.deposits) { const dd = Math.hypot(d.x - snap.x, d.z - snap.z); if (d.discovered && dd < bd) { bd = dd; name = `${d.name.split(' ')[0]} Siding`; } }
+  const town = townNear(s, snap.x, snap.z);
+  if (town) name = `${town.name} Depot`;
   const st: Station = { id: s.nextId++, node, x: snap.x, z: snap.z, name, shipRaw: true, city: false };
+  if (town) st.town = town.id;
   s.stations.push(st);
   s.stats.platformsBuilt++;
   s.rev.structures++; s.rev.track++;
   s.events.push({ type: 'built', what: 'platform', x: st.x, z: st.z });
-  note(s, 'good', `${name} is open for freight.`);
+  note(s, 'good', town ? `${name} is open. Passengers and mail are already on the platform.` : `${name} is open for freight.`);
   // an idle engine with nowhere to go takes the new service
   for (const t of s.trains) if (t.dest == null) { t.dest = st.id; break; }
   return ok(st);

@@ -1,4 +1,5 @@
 import type { CommodityId, ResourceId, UpgradeId } from './config';
+import type { Frontier } from './frontier/types';
 
 export type SampleKind = 0 | 1 | 2 | 3; // 0 at grade, 1 cut/fill earthwork, 2 bridge, 3 tunnel
 export const K_GRADE = 0, K_EARTH = 1, K_BRIDGE = 2, K_TUNNEL = 3;
@@ -11,7 +12,10 @@ export interface RailEdge {
   id: number; a: number; b: number; pts: TrackPoint[]; length: number;
   /** steepest grade in percent, sign ignored */
   maxGrade: number; bridgeCells: number; tunnelCells: number; builtDay: number;
+  /** where the rails are torn up, and how far the repair has got (0..1); no train passes until it is mended */
+  cut?: Cut;
 }
+export interface Cut { i: number; fix: number }
 
 export interface CostItems {
   rails: number; labour: number; grading: number; explosives: number; bridges: number; tunnels: number; land: number;
@@ -45,16 +49,22 @@ export interface Deposit {
   /** an extension only core drilling can find, fixed by the seed */
   hiddenExtension: number; extensionFound: boolean;
   rumor: { x: number; z: number; r: number } | null;
+  /** the rival company holding this claim, if one does */
+  holder?: number;
 }
 
-export interface Station { id: number; node: number; x: number; z: number; name: string; shipRaw: boolean; city: boolean }
+export interface Station { id: number; node: number; x: number; z: number; name: string; shipRaw: boolean; city: boolean; /** the settlement this platform serves */ town?: number }
 export interface Mine {
   id: number; deposit: number; x: number; z: number; stock: number; active: boolean; exhausted: boolean;
   producedTotal: number; builtDay: number; status: string;
+  /** condition, 0..STRUCT.works; absent means sound */
+  hp?: number;
+  /** out of action until it is half mended */
+  wrecked?: boolean;
 }
 export interface Mill {
   id: number; mine: number; x: number; z: number; stock: number; active: boolean; builtDay: number;
-  processedTotal: number; status: string;
+  processedTotal: number; status: string; hp?: number; wrecked?: boolean;
 }
 
 export type TrainPhase = 'idle' | 'outbound' | 'loading' | 'inbound' | 'unloading' | 'blocked';
@@ -64,6 +74,8 @@ export interface Trip {
   dist: number; prev: number;
   /** station the trip ends at (absent in saves written before it was recorded) */
   to?: number;
+  /** distance at which the train has to stand because the track is out ahead */
+  stop?: number;
 }
 export interface Train {
   id: number; loco: string; name: string; wagons: number;
@@ -74,11 +86,15 @@ export interface Train {
   /** where it stands when not on a trip */
   at: number; dwell: number; consist: number; status: string;
   tripsDone: number; hauled: number; speed: number;
+  hp?: number;
+  /** days left in the shops after a wreck */
+  shop?: number;
 }
 
 export type LedgerCat =
   | 'sales' | 'construction' | 'equipment' | 'claims' | 'survey' | 'terrain'
-  | 'mine_ops' | 'mill_ops' | 'train_ops' | 'maintenance' | 'interest' | 'asset_sale';
+  | 'mine_ops' | 'mill_ops' | 'train_ops' | 'maintenance' | 'interest' | 'asset_sale'
+  | 'guard' | 'repairs' | 'penalties' | 'shares' | 'contracts' | 'bounties' | 'dividends';
 
 export interface Period {
   index: number; startDay: number;
@@ -126,6 +142,8 @@ export interface GameState {
   objective: number;
   stats: Stats;
   notes: Note[];
+  /** everything beyond the company's own fence: towns, riders, posts, gangs, rivals, what has been explored */
+  frontier: Frontier;
   nextId: number;
   /** bumped whenever terrain / track / structures change, so the renderer knows what to rebuild */
   rev: { terrain: number; track: number; structures: number; trees: number };
@@ -141,7 +159,13 @@ export type SimEvent =
   | { type: 'arrive'; train: number }
   | { type: 'built'; what: string; x: number; z: number }
   | { type: 'objective'; index: number }
-  | { type: 'discovery'; deposit: number };
+  | { type: 'discovery'; deposit: number }
+  | { type: 'shot'; x: number; z: number; tx: number; tz: number; heavy: boolean }
+  | { type: 'fell'; x: number; z: number; faction: number }
+  | { type: 'wreck'; x: number; z: number }
+  | { type: 'alarm'; x: number; z: number; text: string; grave: boolean }
+  | { type: 'wire'; from: number; text: string }
+  | { type: 'outcome' };
 
 export interface Result<T = undefined> { ok: boolean; error?: string; value?: T }
 export const ok = <T>(value?: T): Result<T> => ({ ok: true, value });

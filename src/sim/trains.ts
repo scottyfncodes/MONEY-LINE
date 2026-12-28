@@ -5,6 +5,9 @@ import { findPath, pathPoints, reservedEdges, stationById } from './rail';
 import { cumulative } from './route';
 import type { GameState, Result, Station, TrackPoint, Train, Trip } from './types';
 import { fail, ok } from './types';
+import { STRUCT } from './frontier/config';
+import { heldUp } from './frontier/outlaws';
+import { creditCargo, townById, trainArrives } from './frontier/towns';
 
 export const cargoTons = (t: Train) => Object.values(t.cargo).reduce((a, b) => a + (b ?? 0), 0);
 export const trainById = (s: GameState, id: number) => s.trains.find((t) => t.id === id);
@@ -40,7 +43,7 @@ export function planService(s: GameState, train: Train, dest: Station | undefine
   if (!dest) return none('No service assigned');
   const home = stationById(s, train.home)!;
   const path = findPath(s, home.node, dest.node);
-  if (!path) return none(`No track from the terminal to ${dest.name}`);
+  if (!path) return none(findPath(s, home.node, dest.node, undefined, true) ? `The line to ${dest.name} is cut` : `No track from the terminal to ${dest.name}`);
   const out = pathPoints(s, path.steps), back = out.slice().reverse();
   const loco = LOCOS[train.loco];
   const emptyGrade = rulingGrade(out, cumulative(out)), loadedGrade = rulingGrade(back, cumulative(back));
@@ -89,8 +92,15 @@ function advance(s: GameState, t: Train, dtDays: number): boolean {
   const ease = Math.min(1, 0.35 + Math.min(trip.dist, trip.length - trip.dist) / 3);
   v *= ease;
   t.speed = v;
-  const move = Math.min(v * dtDays, trip.length - trip.dist);
-  trip.prev = trip.dist; trip.dist += move;
+  let move = Math.min(v * dtDays, trip.length - trip.dist);
+  trip.prev = trip.dist;
+  // rails gone ahead, or a gang across the line: stand and wait
+  if (trip.stop != null && trip.dist + move >= trip.stop) move = Math.max(0, trip.stop - trip.dist);
+  const robbed = heldUp(s, t);
+  if (robbed) move = 0;
+  if (move <= 1e-9 && trip.dist < trip.length - 1e-6) { t.speed = 0; t.status = robbed ? 'Held up by outlaws' : 'Standing: the track is out ahead'; return false; }
+  if (t.status.startsWith('Held up') || t.status.startsWith('Standing: the')) t.status = 'Under way again';
+  trip.dist += move;
   spend(s, move * loco.fuelPerCell * (0.7 + 0.5 * Math.min(1.5, ratio)), 'train_ops');
   return trip.dist >= trip.length - 1e-6;
 }
@@ -107,6 +117,8 @@ function loadAt(s: GameState, t: Train, st: Station, dtDays: number): number {
     if (q <= 0) return;
     from.stock -= q; t.cargo[c] = (t.cargo[c] ?? 0) + q; room -= q; budget -= q; loaded += q;
   };
+  const town = st.town != null ? townById(s, st.town) : null;
+  if (town) take('express', town);
   for (const l of works.mills) {
     const mine = s.mines.find((m) => m.id === l.mine); if (!mine) continue;
     const dep = s.deposits.find((d) => d.id === mine.deposit)!;
@@ -124,7 +136,7 @@ function loadAt(s: GameState, t: Train, st: Station, dtDays: number): number {
 
 function availableAt(s: GameState, st: Station): number {
   const works = stationWorks(s, st);
-  let a = works.mills.reduce((x, l) => x + l.stock, 0);
+  let a = works.mills.reduce((x, l) => x + l.stock, 0) + (st.town != null ? townById(s, st.town)?.stock ?? 0 : 0);
   for (const m of works.mines) { const hasMill = s.mills.some((l) => l.mine === m.id && l.active); if (!hasMill || st.shipRaw) a += m.stock; }
   return a;
 }
@@ -134,7 +146,7 @@ function sellCargo(s: GameState, t: Train) {
   for (const [c, q] of Object.entries(t.cargo) as Array<[CommodityId, number]>) {
     if (!q || q <= 0) continue;
     const p = price(s, c, s.day);
-    total += q * p; tons += q;
+    total += q * p; tons += q; creditCargo(s, c, q);
     parts.push(`${q.toFixed(q < 10 ? 1 : 0)} t ${COMMODITIES[c].name.toLowerCase()} at $${p.toFixed(0)}`);
     if (c.endsWith('conc')) conc = true;
   }
@@ -155,6 +167,12 @@ function sellCargo(s: GameState, t: Train) {
 /** One tick of every train: dispatch, run, load, unload and sell. Cargo exists only in stockpiles or wagons. */
 export function tickTrains(s: GameState, dtDays: number) {
   for (const t of s.trains) {
+    if (t.shop) {
+      t.speed = 0; t.shop = Math.max(0, t.shop - dtDays); t.status = `In the shops: ${Math.ceil(t.shop)} days of repairs`;
+      if (t.shop > 0) continue;
+      delete t.shop; spend(s, STRUCT.trainShopCost, 'repairs'); note(s, 'info', `${t.name} is out of the shops.`);
+    }
+    if (t.hp != null && !t.trip) { t.hp += 60 * dtDays; if (t.hp >= STRUCT.train) delete t.hp; }
     const home = stationById(s, t.home)!;
     const dest = t.dest != null ? stationById(s, t.dest) : undefined;
     if (t.phase === 'idle' || t.phase === 'blocked') {
@@ -168,7 +186,7 @@ export function tickTrains(s: GameState, dtDays: number) {
       else { t.phase = 'blocked'; t.status = r === 'busy' ? 'Held at the terminal: line occupied' : `No track to ${dest.name}`; }
     } else if (t.phase === 'outbound') {
       // the engine is wherever its trip ended, even if the service was changed while it was on the road
-      if (advance(s, t, dtDays)) { t.at = t.trip!.to ?? dest?.id ?? t.at; t.trip = null; t.phase = 'loading'; t.dwell = 0; t.speed = 0; s.events.push({ type: 'arrive', train: t.id }); }
+      if (advance(s, t, dtDays)) { t.at = t.trip!.to ?? dest?.id ?? t.at; t.trip = null; t.phase = 'loading'; t.dwell = 0; t.speed = 0; s.events.push({ type: 'arrive', train: t.id }); const town = townById(s, stationById(s, t.at)?.town ?? -1); if (town) trainArrives(s, town, 0); }
     } else if (t.phase === 'loading') {
       const st = stationById(s, t.at)!;
       const got = loadAt(s, t, st, dtDays);
@@ -177,13 +195,13 @@ export function tickTrains(s: GameState, dtDays: number) {
       const full = load >= cap - 0.01;
       // the works may trickle more in all month: once the platform is swept clean, a part load goes
       const nothingLeft = availableAt(s, st) < 0.5; void got;
-      t.status = load <= 0.01 ? `Waiting for ore at ${st.name}` : `Loading at ${st.name}: ${load.toFixed(0)} of ${cap} t`;
+      t.status = load <= 0.01 ? `Waiting for ${st.town != null ? 'passengers' : 'ore'} at ${st.name}` : `Loading at ${st.name}: ${load.toFixed(0)} of ${cap} t`;
       // taken off this service (or sent elsewhere) while out on the line: come home with whatever is aboard
       const recalled = t.dest !== st.id;
       const conc = Object.entries(t.cargo).reduce((a, [c, q]) => a + (c.endsWith('conc') ? q ?? 0 : 0), 0);
       // A few tons of concentrate pay for a trip; rock only pays by the trainload, unless no more is coming.
       const digging = stationWorks(s, st).mines.some((m) => m.active && !m.exhausted);
-      const worthIt = conc >= 2 || (load > 0.5 && !digging);
+      const worthIt = conc >= 2 || (t.cargo.express ?? 0) >= Math.min(8, cap * 0.5) || (load > 0.5 && !digging);
       if (full || recalled || (worthIt && nothingLeft && t.dwell >= STATION.dwellDays)) {
         const r = beginTrip(s, t, st.node, home.node, home.id);
         if (r === 'ok') { t.phase = 'inbound'; t.status = `Hauling ${load.toFixed(0)} t to ${home.name}`; s.events.push({ type: 'depart', train: t.id }); }
@@ -264,6 +282,7 @@ export function sellTrain(s: GameState, trainId: number): Result {
   const t = trainById(s, trainId);
   if (!t) return fail('No such engine.');
   if (s.trains.length <= 1) return fail('The company cannot sell its last engine.');
+  if (t.shop) return fail('Nobody buys an engine out of the repair shop.');
   if (t.trip || cargoTons(t) > 0) return fail('Wait until the engine is back at the terminal and unloaded.');
   s.trains.splice(s.trains.indexOf(t), 1);
   const p = Math.round(LOCOS[t.loco].price * FINANCE.resaleFactor);
