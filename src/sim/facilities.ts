@@ -6,6 +6,7 @@ import type { Deposit, GameState, Mill, Mine, Result, Station } from './types';
 import { fail, ok } from './types';
 import { ci, quant, vi } from './worldgen';
 import { LOCOS } from './config';
+import { rivalDef } from './frontier/config';
 
 const N = WORLD.size;
 export const mineTier = (s: GameState) => MINE.tiers[s.upgrades.steam_drills ? 1 : 0];
@@ -19,19 +20,25 @@ function trackTooClose(s: GameState, x: number, z: number, r: number): boolean {
   for (const j of s.jobs) for (const p of j.pts) if (Math.hypot(p.x - x, p.z - z) < r) return true;
   return false;
 }
-function siteProblem(s: GameState, x: number, z: number, half: number, maxRelief: number): string | null {
+export function siteProblem(s: GameState, x: number, z: number, half: number, maxRelief: number): string | null {
   if (!inBounds(x, z, half + 1)) return 'Too close to the edge of the survey.';
   if (padWet(s, x, z, half)) return 'The river runs through this site.';
   if (Math.hypot(x - s.city.x, z - s.city.z) < s.city.radius + 3) return 'That ground belongs to the city.';
   if (trackTooClose(s, x, z, 1.7)) return 'Too close to the track. Leave room for the line.';
   for (const m of [...s.mines, ...s.mills]) if (Math.hypot(m.x - x, m.z - z) < 4) return 'Too close to another works.';
+  for (const p of s.frontier.posts) if (Math.hypot(p.x - x, p.z - z) < 3.4) return `${p.name} stands there.`;
+  for (const t of s.frontier.towns) if (Math.hypot(t.x - x, t.z - z) < 5) return `That ground belongs to ${t.name}.`;
+  for (const r of s.frontier.rivals) if (!r.fallen) {
+    if (Math.hypot(r.x - x, r.z - z) < 8) return `That ground belongs to ${rivalDef(r.id).seat}.`;
+    if (r.mines.some((m) => Math.hypot(m.x - x, m.z - z) < 4) || r.lines.some((l) => l.pts.some((p, i) => i <= l.applied && Math.hypot(p.x - x, p.z - z) < 1.7))) return `${rivalDef(r.id).company} is already using that ground.`;
+  }
   const relief = padRelief(s, x, z, half);
   if (relief > maxRelief + 1e-3) return `Ground too uneven for a building pad (${relief.toFixed(1)} levels of relief, ${maxRelief} allowed). Grade it level first.`;
   return null;
 }
 
 /** Level the building pad to its mean height. Only small corrections are left by the relief limit. */
-function levelPad(s: GameState, x: number, z: number, half: number) {
+export function levelPad(s: GameState, x: number, z: number, half: number) {
   let sum = 0, c = 0;
   for (let vz = Math.floor(z - half); vz <= Math.ceil(z + half); vz++) for (let vx = Math.floor(x - half); vx <= Math.ceil(x + half); vx++) { sum += s.height[vi(vx, vz)]; c++; }
   const h = quant(sum / c);
@@ -125,6 +132,7 @@ export function tickWorks(s: GameState, dtDays: number) {
   for (const m of s.mines) {
     const dep = s.deposits.find((d) => d.id === m.deposit)!;
     if (m.exhausted) { m.status = 'Worked out'; continue; }
+    if (m.wrecked) { m.status = 'Wrecked: waiting on repairs'; continue; }
     if (!m.active) { m.status = 'Suspended'; continue; }
     const room = mt.capacity - m.stock;
     const out = Math.max(0, Math.min((mt.rate / dep.difficulty) * dtDays, room, dep.remaining));
@@ -139,6 +147,7 @@ export function tickWorks(s: GameState, dtDays: number) {
   for (const l of s.mills) {
     const mine = mineById(s, l.mine);
     if (!mine) continue;
+    if (l.wrecked) { l.status = 'Wrecked: waiting on repairs'; continue; }
     if (!l.active) { l.status = 'Suspended'; continue; }
     const dep = s.deposits.find((d) => d.id === mine.deposit)!;
     const yieldPerTon = RESOURCES[dep.resource].concentrateRatio * dep.grade * lt.recovery;

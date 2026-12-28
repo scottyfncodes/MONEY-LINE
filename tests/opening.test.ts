@@ -24,7 +24,7 @@ describe('the opening: the line comes first, the bank comes with it', () => {
     file.version = 1; (file.state as { objective: number }).objective = 1; // "Raise the capital" done, no track yet
     const back = fromSave(file);
     expect(back.objective).toBe(0);
-    expect(SAVE_VERSION).toBe(2);
+    expect(SAVE_VERSION).toBe(3);
   });
 
   it('a version 1 save with the contract already signed moves straight on to the railhead', () => {

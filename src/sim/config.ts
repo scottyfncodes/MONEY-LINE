@@ -4,7 +4,8 @@
  */
 
 export const WORLD = {
-  size: 128,            // cells per side; vertices are size+1
+  size: 192,            // cells per side; vertices are size+1
+  home: 128,            // the first survey: the north-west corner every venture before version 3 was played on
   cellMeters: 30,       // one cell ≈ 30 m on the ground
   levelMeters: 3,       // one elevation level ≈ 3 m
   heightStep: 0.05,     // elevations are quantised to this many levels
@@ -22,8 +23,8 @@ export const TIME = {
 /** One level per cell is a 10% grade (3 m in 30 m). */
 export const gradePct = (levelsPerCell: number) => levelsPerCell * (WORLD.levelMeters / WORLD.cellMeters) * 100;
 
-export type CommodityId = 'gold_ore' | 'gold_conc' | 'silver_ore' | 'silver_conc' | 'coal';
-export type ResourceId = 'gold' | 'silver' | 'coal';
+export type CommodityId = 'gold_ore' | 'gold_conc' | 'silver_ore' | 'silver_conc' | 'coal' | 'copper_ore' | 'copper_conc' | 'express';
+export type ResourceId = 'gold' | 'silver' | 'coal' | 'copper';
 
 export interface CommodityDef { name: string; short: string; basePrice: number; swing: number; color: string }
 export const COMMODITIES: Record<CommodityId, CommodityDef> = {
@@ -32,6 +33,9 @@ export const COMMODITIES: Record<CommodityId, CommodityDef> = {
   silver_ore:  { name: 'Silver ore',         short: 'Ag ore',  basePrice: 19,  swing: 0.22, color: '#9aa3a8' },
   silver_conc: { name: 'Silver concentrate', short: 'Ag conc', basePrice: 345, swing: 0.22, color: '#cfd6da' },
   coal:        { name: 'Coal',               short: 'Coal',    basePrice: 11,  swing: 0.10, color: '#2c2a29' },
+  copper_ore:  { name: 'Copper ore',         short: 'Cu ore',  basePrice: 15,  swing: 0.18, color: '#a86b4a' },
+  copper_conc: { name: 'Copper concentrate', short: 'Cu conc', basePrice: 215, swing: 0.18, color: '#cf8256' },
+  express:     { name: 'Passengers and mail', short: 'fares',  basePrice: 40,  swing: 0.08, color: '#d9c9a8' },
 };
 
 export interface ResourceDef {
@@ -43,6 +47,7 @@ export const RESOURCES: Record<ResourceId, ResourceDef> = {
   gold:   { name: 'Gold',   ore: 'gold_ore',   concentrate: 'gold_conc',   concentrateRatio: 0.125, hardness: 1.0,  claimBase: 9000 },
   silver: { name: 'Silver', ore: 'silver_ore', concentrate: 'silver_conc', concentrateRatio: 0.15,  hardness: 1.15, claimBase: 7000 },
   coal:   { name: 'Coal',   ore: 'coal',       concentrate: null,          concentrateRatio: 0,     hardness: 0.6,  claimBase: 2500 },
+  copper: { name: 'Copper', ore: 'copper_ore', concentrate: 'copper_conc', concentrateRatio: 0.2,   hardness: 0.9,  claimBase: 4800 },
 };
 
 export const FINANCE = {
@@ -124,6 +129,11 @@ export const LOCOS: Record<string, LocoDef> = {
     crewPerDay: 22, fuelPerCell: 0.52, reliability: 0.97,
     blurb: 'Eight coupled drivers. Hauls three times the tonnage up the same hill.',
   },
+  american: {
+    id: 'american', name: 'American', wheels: '4-4-0', price: 9800, tractiveEffort: 11800, weight: 44, speed: 84,
+    crewPerDay: 18, fuelPerCell: 0.42, reliability: 0.97,
+    blurb: 'Tall drivers and long legs. The engine for town services: nearly twice the speed, but no great puller.',
+  },
 };
 
 export const WAGON = { tare: 6, capacity: 12, price: 700, batch: 2, resale: 350 } as const;
@@ -166,8 +176,9 @@ export const SURVEY = {
   names: ['Rumour', 'Preliminary survey', 'Test pits', 'Core drilling'],
 } as const;
 
-export type UpgradeId = 'steam_drills' | 'second_battery' | 'steel_rails' | 'assay_office' | 'giant_powder' | 'track_gangs';
-export interface UpgradeDef { id: UpgradeId; name: string; group: 'Railroad' | 'Mining' | 'Processing' | 'Business'; cost: number; effect: string; shows: string }
+export type UpgradeId = 'steam_drills' | 'second_battery' | 'steel_rails' | 'assay_office' | 'giant_powder' | 'track_gangs'
+  | 'repeaters' | 'gatling_battery' | 'surgeon' | 'telegraph' | 'express_guard' | 'agency';
+export interface UpgradeDef { id: UpgradeId; name: string; group: 'Railroad' | 'Mining' | 'Processing' | 'Business' | 'Company guard'; cost: number; effect: string; shows: string; requires?: UpgradeId }
 export const UPGRADES: UpgradeDef[] = [
   { id: 'steam_drills', name: 'Steam drills & hoist', group: 'Mining', cost: 9500,
     effect: 'Mines extract 27 t/day instead of 14 and hold a larger stockpile. Labour rises to $96/day.',
@@ -187,6 +198,24 @@ export const UPGRADES: UpgradeDef[] = [
   { id: 'assay_office', name: 'Company assay office', group: 'Business', cost: 3000,
     effect: 'Test pits and core drilling cost 40% less.',
     shows: 'An assay office opens beside the city terminal.' },
+  { id: 'repeaters', name: 'Repeating rifles', group: 'Company guard', cost: 4200,
+    effect: 'Every rider, blockhouse and gun crew does 35% more damage.',
+    shows: 'Heavier fire from everyone on the payroll.' },
+  { id: 'gatling_battery', name: 'Gatling battery', group: 'Company guard', cost: 6500, requires: 'repeaters',
+    effect: 'The guard can put Gatling wagons in the field: slow, long-ranged and murderous against riders.',
+    shows: 'Gatling wagons can be raised at the terminal and at company camps.' },
+  { id: 'surgeon', name: 'Company surgeon', group: 'Company guard', cost: 2800,
+    effect: 'Riders mend anywhere, not only at the terminal or a camp, and mend twice as fast there.',
+    shows: 'Hurt riders recover in the field.' },
+  { id: 'telegraph', name: 'Telegraph along the line', group: 'Company guard', cost: 3600,
+    effect: 'The whole railroad keeps watch: track, platforms and posts see much farther, and raids are reported as they set out.',
+    shows: 'Poles and wire beside the track, and a wider view along it.' },
+  { id: 'express_guard', name: 'Armoured express cars', group: 'Company guard', cost: 5200, requires: 'repeaters',
+    effect: 'Trains take half damage, and two messengers aboard each one shoot back.',
+    shows: 'Robbers meet rifles in the express car.' },
+  { id: 'agency', name: 'Detective agency contract', group: 'Company guard', cost: 5800,
+    effect: 'Eight more riders can be kept on the payroll, and new hands report in half the time.',
+    shows: 'A longer payroll.' },
 ];
 
 export const BLAST = { rockDiscount: 0.6 } as const;

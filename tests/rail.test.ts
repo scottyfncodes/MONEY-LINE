@@ -280,7 +280,7 @@ describe('invalid routes are rejected with nothing charged', () => {
     const s = newGame(SEED);
     const c = s.nodes[0];
     rejects(s, [{ x: c.x, z: c.z }, { x: 0.5, z: c.z }], /leaves the surveyed region/);
-    rejects(s, [{ x: c.x, z: c.z }, { x: c.x, z: 140 }], /leaves the surveyed region/);
+    rejects(s, [{ x: c.x, z: c.z }, { x: c.x, z: 205 }], /leaves the surveyed region/);
     rejects(s, [{ x: c.x, z: c.z }, { x: -20, z: -20 }], /leaves the surveyed region/);
   });
   it('across the river with bridges ruled out', () => {

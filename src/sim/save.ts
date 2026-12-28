@@ -1,7 +1,10 @@
+import { WORLD } from './config';
+import { peaceful } from './frontier/setup';
 import { recomputeLocks } from './terrain';
-import type { GameState } from './types';
+import type { Deposit, GameState } from './types';
+import { generateWorld } from './worldgen';
 
-export const SAVE_VERSION = 2;
+export const SAVE_VERSION = 3;
 const TYPED = ['height', 'soil', 'baseHeight', 'forest', 'water', 'waterLevel'] as const;
 
 export interface SaveFile { version: number; savedAt: number; summary: { day: number; cash: number; debt: number; seed: number }; state: Record<string, unknown> }
@@ -34,8 +37,31 @@ export function fromSave(file: SaveFile): GameState {
   st.locked = new Uint8Array(verts);
   st.dirtyCells = []; st.events = [];
   st.rev = { terrain: 1, track: 1, structures: 1, trees: 1 };
+  const f = st.frontier, layers = [f?.explored, f?.visible];
+  if (!f || !Array.isArray(f.units) || !Array.isArray(f.towns) || layers.some((l) => !(l instanceof Uint8Array) || l.length !== cells)) throw new Error('Save is damaged (frontier).');
   recomputeLocks(st);
   return st;
+}
+
+/**
+ * 2 → 3: the valley grew from 128 to 192 cells a side. An older venture keeps every hill it cut and every rail it laid: its
+ * ground is set into the north-west corner of the larger map, which is the same country, and the rest is opened around it.
+ */
+function openValley(state: Record<string, unknown>) {
+  const old = state as unknown as GameState, from = old.size, to = WORLD.size;
+  if (!Number.isInteger(from) || from <= 0 || from > to) return;            // left for the size checks to refuse
+  const fresh = generateWorld(old.seed, peaceful);
+  for (const k of TYPED) {
+    const src = old[k], dst = fresh[k];
+    const side = k === 'height' || k === 'soil' || k === 'baseHeight' ? 1 : 0;
+    if (!ArrayBuffer.isView(src) || src.length !== (from + side) * (from + side)) return;
+    for (let z = 0; z < from + side; z++) dst.set(src.subarray(z * (from + side), (z + 1) * (from + side)) as never, z * (to + side));
+  }
+  for (const k of TYPED) (state as Record<string, unknown>)[k] = fresh[k];
+  state.size = to;
+  const have = new Set(old.deposits.map((d: Deposit) => d.id));
+  old.deposits.push(...fresh.deposits.filter((d) => !have.has(d.id)));
+  state.frontier = fresh.frontier;
 }
 
 /** Schema migrations, oldest first. Version 1 was the first public schema. */
@@ -45,6 +71,7 @@ function migrate(state: Record<string, unknown>, from: number): Record<string, u
     // 1 → 2: the guided path opens with the line itself (borrowing happens at the contract), so a venture that had only
     // been to the bank goes back to the first step; the simulation moves it on if a contract is already signed.
     if (v === 1 && state.objective === 1) state.objective = 0;
+    if (v === 2) openValley(state);
     v++;
   }
   state.version = SAVE_VERSION;

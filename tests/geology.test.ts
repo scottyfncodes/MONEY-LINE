@@ -13,7 +13,10 @@ describe('geology is fixed by the seed', () => {
     const a = newGame(SEED), b = newGame(SEED), c = newGame(SEED + 1);
     expect(a.deposits).toEqual(b.deposits);
     expect(a.deposits.map((d) => d.actualTons)).not.toEqual(c.deposits.map((d) => d.actualTons));
-    expect(a.deposits.map((d) => [d.resource, d.discovered, d.owned])).toEqual([['gold', true, true], ['silver', false, false], ['coal', false, false]]);
+    expect(a.deposits.slice(0, 3).map((d) => [d.resource, d.discovered, d.owned])).toEqual([['gold', true, true], ['silver', false, false], ['coal', false, false]]);
+    // everything beyond the first survey is waiting to be found
+    expect(a.deposits.slice(3).map((d) => d.resource)).toEqual(['copper', 'gold', 'silver', 'coal', 'copper']);
+    expect(a.deposits.slice(3).some((d) => d.discovered || d.owned)).toBe(false);
     expect(silverOf(a).rumor).not.toBeNull();
     expect(silverOf(a).hiddenExtension).toBeGreaterThan(0);
     for (const d of a.deposits) { expect(d.remaining).toBe(d.actualTons); expect(Math.abs(d.bias)).toBeLessThanOrEqual(0.25); }

@@ -3,7 +3,7 @@ import { noise2 } from './rng';
 import type { GameState, LedgerCat, Note, Period, Result } from './types';
 import { fail, ok } from './types';
 
-const CAPITAL: LedgerCat[] = ['construction', 'equipment', 'claims', 'terrain'];
+const CAPITAL: LedgerCat[] = ['construction', 'equipment', 'claims', 'terrain', 'shares'];
 const BOOKED: LedgerCat[] = ['construction', 'equipment', 'claims'];
 
 export function note(s: GameState, kind: Note['kind'], text: string) {
@@ -29,12 +29,13 @@ export function spend(s: GameState, amount: number, cat: LedgerCat) {
 }
 
 /** Every dollar entering the company (other than loans) goes through here. */
-export function earn(s: GameState, amount: number, cat: 'sales' | 'asset_sale') {
+export type IncomeCat = 'sales' | 'asset_sale' | 'contracts' | 'bounties' | 'dividends';
+export function earn(s: GameState, amount: number, cat: IncomeCat) {
   if (!(amount > 0)) return;
   const f = s.finance;
   f.cash += amount;
   f.period.by[cat] = (f.period.by[cat] ?? 0) + amount;
-  if (cat === 'sales') { f.period.revenue += amount; f.totals.revenue += amount; f.today += amount; }
+  if (cat !== 'asset_sale') { f.period.revenue += amount; f.totals.revenue += amount; f.today += amount; }
 }
 
 export const creditLimit = (s: GameState) =>
@@ -73,7 +74,7 @@ export function restructure(s: GameState): Result {
 /** Market price in $/ton. A slow cycle plus a little weather, fixed by the seed: reloading never rerolls it. */
 export function price(s: { seed: number }, c: CommodityId, day: number): number {
   const def = COMMODITIES[c];
-  const k = c.startsWith('gold') ? 1 : c.startsWith('silver') ? 2 : 3;
+  const k = c.startsWith('gold') ? 1 : c.startsWith('silver') ? 2 : c.startsWith('copper') ? 4 : c === 'express' ? 5 : 3;
   const cycle = Math.sin((day / (83 + k * 17)) * Math.PI * 2 + s.seed * 0.37 + k * 1.9);
   const weather = noise2(day / 9, k * 31.7, s.seed + 400 + k) * 2 - 1;
   return Math.round(def.basePrice * (1 + def.swing * (0.72 * cycle + 0.28 * weather)) * 100) / 100;
