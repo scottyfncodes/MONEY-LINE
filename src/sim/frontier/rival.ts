@@ -1,6 +1,7 @@
 import { suggestRoute } from '../autoroute';
 import { RESOURCES, TRACK } from '../config';
 import { note, price } from '../economy';
+import { fellTrees } from '../facilities';
 import { earthworkAt } from '../rail';
 import { DEFAULT_ROUTE_OPTIONS, cumulative, planRoute } from '../route';
 import { heightAt, padRelief, padWet, recomputeLocks } from '../terrain';
@@ -103,6 +104,7 @@ function opened(s: GameState, r: Rival, l: RivalLine) {
   if (l.dep != null) {
     const d = s.deposits.find((q) => q.id === l.dep)!;
     r.mines.push({ id: s.nextId++, dep: d.id, x: d.x, z: d.z, hp: RIVAL.mineHp, max: RIVAL.mineHp, stock: 0 });
+    fellTrees(s, d.x, d.z, 3);
     recomputeLocks(s);
     if (hasSeen(s, d.x, d.z)) { d.discovered = true; note(s, 'warn', `${rivalDef(r.id).company} has a mine working on the ${d.name}.`); }
   }

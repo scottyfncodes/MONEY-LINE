@@ -38,6 +38,11 @@ export function siteProblem(s: GameState, x: number, z: number, half: number, ma
 }
 
 /** Level the building pad to its mean height. Only small corrections are left by the relief limit. */
+/** Clear standing timber from a square of ground. */
+export function fellTrees(s: GameState, x: number, z: number, half: number) {
+  for (let cz = Math.floor(z - half); cz < Math.ceil(z + half); cz++) for (let cx = Math.floor(x - half); cx < Math.ceil(x + half); cx++)
+    if (cx >= 0 && cz >= 0 && cx < N && cz < N && s.forest[ci(cx, cz)]) { s.forest[ci(cx, cz)] = 0; s.rev.trees++; }
+}
 export function levelPad(s: GameState, x: number, z: number, half: number) {
   let sum = 0, c = 0;
   for (let vz = Math.floor(z - half); vz <= Math.ceil(z + half); vz++) for (let vx = Math.floor(x - half); vx <= Math.ceil(x + half); vx++) { sum += s.height[vi(vx, vz)]; c++; }
@@ -47,8 +52,7 @@ export function levelPad(s: GameState, x: number, z: number, half: number) {
     s.soil[i] = quant(Math.max(0, s.soil[i] + (h - s.height[i])));
     s.height[i] = h;
   }
-  for (let cz = Math.floor(z - half); cz < Math.ceil(z + half); cz++) for (let cx = Math.floor(x - half); cx < Math.ceil(x + half); cx++)
-    if (cx >= 0 && cz >= 0 && cx < N && cz < N && s.forest[ci(cx, cz)]) { s.forest[ci(cx, cz)] = 0; s.rev.trees++; }
+  fellTrees(s, x, z, half);
   markDirty(s, x - half - 1, z - half - 1, x + half + 1, z + half + 1);
 }
 

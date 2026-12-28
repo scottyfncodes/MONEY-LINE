@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { CLAIM_RING, ownClaim, theWorld } from './GameView';
 import { suggestRoute } from '../sim/autoroute';
 import {
@@ -8,31 +8,19 @@ import {
 import { availableCredit, avgDaily, creditLimit, monthlyRate, periodNet, price } from '../sim/economy';
 import { dailyOpsCost, millTier, mineTier, stationWorks } from '../sim/facilities';
 import { SURVEY_NAMES, claimPrice, estimate, surveyCost } from '../sim/geology';
-import { MILES_PER_CELL, edgeById, totalTrackLength } from '../sim/rail';
+import { edgeById, totalTrackLength } from '../sim/rail';
 import { heightAt, soilAt } from '../sim/terrain';
 import { cargoTons, maxWagons, planService, spareWagons } from '../sim/trains';
 import type { Deposit, GameState, Train } from '../sim/types';
 import { ci } from '../sim/worldgen';
+import { STRUCT } from '../sim/frontier/config';
+import { postUpkeep } from '../sim/frontier/posts';
+import { townById } from '../sim/frontier/towns';
+import { guardOf, guardWages } from '../sim/frontier/units';
 import { isPhone, loanFor, useUI } from '../store';
+import { Btn, Health, Row, Section, feet, miles, tons, usePhone } from './bits';
+import { FrontierCard, GuardPanel, ValleyPanel } from './Frontier';
 
-/** True on a phone-sized screen, and kept true or false as the window changes. */
-export function usePhone(): boolean {
-  return useSyncExternalStore((cb) => { const m = matchMedia('(max-width: 820px)'); m.addEventListener('change', cb); return () => m.removeEventListener('change', cb); }, isPhone, () => false);
-}
-
-const tons = (v: number) => `${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1)} t`;
-const miles = (cells: number) => `${(cells * MILES_PER_CELL).toFixed(2)} mi`;
-const feet = (levels: number) => `${Math.round(levels * WORLD.levelMeters * 3.281).toLocaleString('en-US')} ft`;
-
-export function Row({ k, v, tone }: { k: string; v: ReactNode; tone?: 'good' | 'bad' | 'dim' }) {
-  return <div className="row"><span className="k">{k}</span><span className={`v ${tone ?? ''}`}>{v}</span></div>;
-}
-function Section({ title, children, aside }: { title: string; children: ReactNode; aside?: ReactNode }) {
-  return <section className="sec"><header><h3>{title}</h3>{aside}</header>{children}</section>;
-}
-function Btn({ children, onClick, disabled, kind, title }: { children: ReactNode; onClick: () => void; disabled?: boolean; kind?: 'primary' | 'ghost' | 'danger'; title?: string }) {
-  return <button type="button" className={`btn ${kind ?? ''}`} onClick={onClick} disabled={disabled} title={title}>{children}</button>;
-}
 function Spark({ values, w = 120, h = 28 }: { values: number[]; w?: number; h?: number }) {
   const lo = Math.min(...values), hi = Math.max(...values), span = hi - lo || 1;
   const d = values.map((v, i) => `${i ? 'L' : 'M'}${((i / (values.length - 1)) * w).toFixed(1)} ${(h - 2 - ((v - lo) / span) * (h - 4)).toFixed(1)}`).join(' ');
@@ -47,7 +35,7 @@ function FinancePanel({ g }: { g: GameState }) {
   const interestDay = (f.debt * monthlyRate(g)) / 30;
   const cats: Array<[string, number]> = [
     ['Mine wages', p.by.mine_ops ?? 0], ['Mill running', p.by.mill_ops ?? 0], ['Trains: crew and coal', p.by.train_ops ?? 0],
-    ['Track upkeep', p.by.maintenance ?? 0], ['Surveys', p.by.survey ?? 0],
+    ['Track upkeep', p.by.maintenance ?? 0], ['Surveys', p.by.survey ?? 0], ['Company guard', p.by.guard ?? 0], ['Repairs', p.by.repairs ?? 0], ['Contracts broken', p.by.penalties ?? 0],
   ];
   const commodities = (Object.keys(COMMODITIES) as CommodityId[]).filter((c) => c === 'gold_conc' || c === 'gold_ore' || g.deposits.some((d) => d.discovered && (RESOURCES[d.resource].ore === c || RESOURCES[d.resource].concentrate === c)));
   return (
@@ -75,7 +63,8 @@ function FinancePanel({ g }: { g: GameState }) {
         )}
       </Section>
       <Section title={`Month ${p.index + 1}`} aside={<span className="tag">day {g.day - p.startDay + 1} of 30</span>}>
-        <Row k="Sales" v={fmtMoney(p.revenue)} tone="good" />
+        <Row k="Sales" v={fmtMoney(p.by.sales ?? 0)} tone="good" />
+        {([['Contracts', p.by.contracts], ['Bounties', p.by.bounties], ['Dividends', p.by.dividends]] as const).filter(([, v]) => (v ?? 0) > 0).map(([k, v]) => <Row key={k} k={k} v={fmtMoney(v!)} tone="good" />)}
         {cats.filter(([, v]) => v > 0).map(([k, v]) => <Row key={k} k={k} v={fmtMoney(-v)} />)}
         <Row k="Interest" v={fmtMoney(-p.interest)} />
         <div className="rule" />
@@ -86,6 +75,7 @@ function FinancePanel({ g }: { g: GameState }) {
       <Section title="Running cost per day">
         <Row k="Mines" v={fmtMoney(ops.mines)} /><Row k="Mills" v={fmtMoney(ops.mills)} /><Row k="Train crews" v={fmtMoney(ops.trains)} />
         <Row k={`Track upkeep (${miles(totalTrackLength(g))})`} v={fmtMoney(ops.maintenance)} /><Row k="Interest" v={fmtMoney(interestDay)} />
+        {g.frontier.mode === 'war' && <Row k="Guard and posts" v={fmtMoney(guardWages(g) + postUpkeep(g))} />}
         <div className="rule" /><Row k="Earning, 7-day average" v={`${fmtMoney(avgDaily(g))}/day`} tone={avgDaily(g) >= 0 ? 'good' : 'bad'} />
       </Section>
       {f.history.length > 0 && (
@@ -136,6 +126,8 @@ function TrainCard({ g, t }: { g: GameState; t: Train }) {
           {plan.ok && plan.maxWagons < t.wagons && <p className="hint">The grade holds this engine to {plan.maxWagons} hoppers. An easier line or a stronger engine would take them all.</p>}
         </>
       )}
+      {t.hp != null && <Health hp={t.hp} max={STRUCT.train} />}
+      {guardOf(g).some((u) => u.aboard === t.id) && <Row k="Riding guard" v={guardOf(g).filter((u) => u.aboard === t.id).map((u) => u.name).join(', ')} />}
       <Row k="Aboard now" v={load > 0 ? Object.entries(t.cargo).filter(([, q]) => (q ?? 0) > 0.05).map(([c, q]) => `${tons(q!)} ${COMMODITIES[c as CommodityId].short}`).join(', ') : 'Empty'} />
       <Row k="Running cost" v={`${fmtMoney(loco.crewPerDay)}/day crew · $${loco.fuelPerCell.toFixed(2)} coal per cell`} tone="dim" />
       <Row k="Hauled to date" v={`${tons(t.hauled)} in ${t.tripsDone} trips`} tone="dim" />
@@ -181,7 +173,7 @@ function TrainsPanel({ g }: { g: GameState }) {
 // ───────────────────────────── Works (upgrades) ─────────────────────────────
 function WorksPanel({ g }: { g: GameState }) {
   const run = useUI((s) => s.run);
-  const groups = ['Mining', 'Processing', 'Railroad', 'Business'] as const;
+  const groups = [...(g.frontier.mode === 'war' ? ['Company guard'] as const : []), 'Mining', 'Processing', 'Railroad', 'Business'] as const;
   return (
     <>
       {groups.map((grp) => (
@@ -191,7 +183,8 @@ function WorksPanel({ g }: { g: GameState }) {
               <header><h4>{u.name}</h4>{g.upgrades[u.id] ? <span className="tag good">Installed</span> : <span className="tag">{fmtMoney(u.cost)}</span>}</header>
               <p className="status">{u.effect}</p>
               <p className="hint">{u.shows}</p>
-              {!g.upgrades[u.id] && <Btn kind="primary" onClick={() => run({ type: 'upgrade', id: u.id })}>Install · {fmtMoney(u.cost)}</Btn>}
+              {u.requires && !g.upgrades[u.requires] && <p className="hint bad">Needs {UPGRADES.find((q) => q.id === u.requires)!.name.toLowerCase()} first.</p>}
+              {!g.upgrades[u.id] && <Btn kind="primary" onClick={() => run({ type: 'upgrade', id: u.id })} disabled={!!u.requires && !g.upgrades[u.requires]}>Install · {fmtMoney(u.cost)}</Btn>}
             </div>
           ))}
         </Section>
@@ -465,6 +458,7 @@ function SelectionPanel({ g }: { g: GameState }) {
     return (
       <Section title={`${d.name} mine`} aside={<span className="tag">{t.name}</span>}>
         <p className="status">{m.status}</p>
+        {m.hp != null && <Health hp={m.hp} max={STRUCT.works} />}
         <Row k="Mineral" v={res.name} />
         <Row k="Reserves, estimated" v={m.exhausted ? 'Worked out' : `${e.low.toLocaleString('en-US')} – ${e.high.toLocaleString('en-US')} t`} />
         <Row k="Output" v={`${rate.toFixed(0)} t/day`} />
@@ -483,6 +477,7 @@ function SelectionPanel({ g }: { g: GameState }) {
     return (
       <Section title="Stamp mill" aside={<span className="tag">{t.name}</span>}>
         <p className="status">{l.status}</p>
+        {l.hp != null && <Health hp={l.hp} max={STRUCT.works} />}
         <Row k="Ore waiting" v={tons(mine?.stock ?? 0)} />
         <Row k="Concentrate ready" v={`${tons(l.stock)} of ${t.capacity} t`} />
         <div className="meter"><span style={{ width: `${(l.stock / t.capacity) * 100}%` }} /></div>
@@ -496,9 +491,10 @@ function SelectionPanel({ g }: { g: GameState }) {
   }
   if (sel.kind === 'station') {
     const st = g.stations.find((x) => x.id === sel.id); if (!st) return null;
-    const w = stationWorks(g, st);
+    const w = stationWorks(g, st), town = st.town != null ? townById(g, st.town) : null;
     return (
-      <Section title={st.name} aside={<span className="tag">Freight platform</span>}>
+      <Section title={st.name} aside={<span className="tag">{town ? 'Town depot' : 'Freight platform'}</span>}>
+        {town && <Row k={`Passengers and mail at ${town.name}`} v={tons(town.stock)} tone="good" />}
         <Row k="Serves" v={`${w.mines.length} mine${w.mines.length === 1 ? '' : 's'}, ${w.mills.length} mill${w.mills.length === 1 ? '' : 's'}`} />
         <Row k="Ore waiting" v={tons(w.mines.reduce((a, m) => a + m.stock, 0))} />
         <Row k="Concentrate waiting" v={tons(w.mills.reduce((a, m) => a + m.stock, 0))} />
@@ -517,6 +513,7 @@ function SelectionPanel({ g }: { g: GameState }) {
       </Section>
     );
   }
+  if (sel.kind === 'post' || sel.kind === 'town' || sel.kind === 'hideout' || sel.kind === 'seat' || sel.kind === 'rmine' || sel.kind === 'foe') return <FrontierCard g={g} kind={sel.kind} id={sel.id} />;
   if (sel.kind === 'edge') {
     const e = edgeById(g, sel.id); if (!e) return null;
     const plain = e.length - e.bridgeCells - e.tunnelCells;
@@ -524,6 +521,7 @@ function SelectionPanel({ g }: { g: GameState }) {
     const busy = g.trains.some((t) => t.trip?.edges.includes(e.id));
     return (
       <Section title="Line section" aside={<span className="tag">{g.upgrades.steel_rails ? 'Steel rail' : 'Iron rail'}</span>}>
+        {e.cut && <p className="alert">The track is blown up here. A work gang mends it in a day; left alone, the section men take {STRUCT.cutDays}.</p>}
         <Row k="Length" v={miles(e.length)} /><Row k="Steepest grade" v={`${e.maxGrade.toFixed(1)}%`} />
         <Row k="Trestle / tunnel" v={`${miles(e.bridgeCells)} / ${miles(e.tunnelCells)}`} />
         <Row k="Opened" v={`day ${e.builtDay}`} /><Row k="Upkeep" v={`${fmtMoney(up)}/day`} />
@@ -546,7 +544,7 @@ function SelectionPanel({ g }: { g: GameState }) {
   );
 }
 
-const TITLES: Record<string, string> = { survey: 'Survey', terrain: 'Terrain', rail: 'Railroad', build: 'Build', trains: 'Trains', finance: 'Finance', works: 'Works', inspect: 'Inspect' };
+const TITLES: Record<string, string> = { survey: 'Survey', terrain: 'Terrain', rail: 'Railroad', build: 'Build', trains: 'Trains', finance: 'Finance', works: 'Works', inspect: 'Inspect', guard: 'Company guard', valley: 'The valley' };
 
 export function SidePanel() {
   const g = useUI((s) => s.game)!;
@@ -556,7 +554,7 @@ export function SidePanel() {
   const set = useUI((s) => s.set);
   useUI((s) => s.rev);
   const phone = usePhone();
-  const showSel = !!sel && (tool === 'inspect' || tool === 'trains' || tool === 'finance' || tool === 'works');
+  const showSel = !!sel && (tool === 'inspect' || tool === 'trains' || tool === 'finance' || tool === 'works' || tool === 'valley');
   if (!open || (tool === 'inspect' && !sel)) {
     if (!phone || sel) return null;
     return tool === 'rail' ? <RailDock g={g} /> : tool === 'build' || tool === 'terrain' || tool === 'survey' ? <ToolDock g={g} /> : null;
@@ -572,6 +570,8 @@ export function SidePanel() {
           : tool === 'finance' ? <FinancePanel g={g} />
           : tool === 'trains' ? <TrainsPanel g={g} />
           : tool === 'works' ? <WorksPanel g={g} />
+          : tool === 'guard' ? <GuardPanel g={g} />
+          : tool === 'valley' ? <ValleyPanel g={g} />
           : tool === 'survey' ? <SurveyPanel g={g} />
           : tool === 'terrain' ? <TerrainPanel g={g} />
           : tool === 'rail' ? <RailPanel g={g} />

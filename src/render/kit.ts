@@ -16,6 +16,7 @@ export const PAL = {
   brass: 0xc79a3c, copper: 0xb5683a, black: 0x26262a, boiler: 0x2f3b36, cab: 0x8e3a2b, wagon: 0x5e4a3a, wagonIron: 0x3c3b3d,
   ore: 0x9a8a62, gold: 0xe0b23a, conc: 0xd9c27a, coal: 0x2a2826, silver: 0xc8ced2,
   brick: 0x9c5a44, brickDark: 0x7f4636, roof: 0x5d595c, roofRed: 0x9b5544, plaster: 0xd9c9a8, canvas: 0xe4dcc6, stone: 0xa39c8e,
+  sand: 0xd9ae7c, sandPale: 0xe6c79a, redRock: 0xb8664a, redRockDark: 0x934c37, redRockPale: 0xcf8a63, prairie: 0xd2bb6c, adobe: 0xe8cfa6,
   window: 0xf2d489, flag: 0xb4352b, stake: 0xf1ead6,
 };
 
@@ -97,39 +98,45 @@ export function setPile(m: THREE.Mesh, fraction: number, maxScale = 1.5) {
   m.scale.set(sc, sc * (0.6 + 0.4 * f), sc);
 }
 
-/** A small tank engine (0-4-0T) or a larger tender engine (2-8-0). Built along +x, wheels on y=0. */
-export function makeLoco(kind: string): THREE.Group {
+/**
+ * A small tank engine (0-4-0T), a freight engine (2-8-0) or a tall-drivered passenger engine (4-4-0). Built along +x, wheels on y=0.
+ * `livery` paints another company's engine in its own colours.
+ */
+export function makeLoco(kind: string, livery: { cab: number; boiler: number } = { cab: PAL.cab, boiler: PAL.boiler }): THREE.Group {
   const g = new THREE.Group();
   const k = new Kit();
-  const big = kind === 'consolidation';
+  const fast = kind === 'american', big = kind === 'consolidation' || fast;
   const L = big ? 1.5 : 1.02, W = 0.34;
-  const hw = 0.085, bw = big ? 0.15 : 0.14;                 // wheel radius, boiler radius
+  const hw = 0.085, bw = fast ? 0.125 : big ? 0.15 : 0.14;  // wheel radius, boiler radius
+  const drive = fast ? 0.13 : hw;                           // driving wheels
   // frame and running gear
   k.box(PAL.black, L, 0.06, W * 0.86, 0, hw * 1.25, 0);
-  const wheels = big ? [-0.42, -0.2, 0.02, 0.24] : [-0.16, 0.16];
+  const wheels = fast ? [-0.34, -0.04] : big ? [-0.42, -0.2, 0.02, 0.24] : [-0.16, 0.16];
   for (const wx of wheels) for (const side of [-1, 1]) {
-    k.add(new THREE.CylinderGeometry(hw, hw, 0.04, 10), PAL.iron, wx, hw, side * W * 0.42, Math.PI / 2, 0, 0);
-    k.add(new THREE.CylinderGeometry(hw * 0.45, hw * 0.45, 0.05, 6), PAL.cab, wx, hw, side * W * 0.43, Math.PI / 2, 0, 0);
+    k.add(new THREE.CylinderGeometry(drive, drive, 0.04, 12), PAL.iron, wx, drive, side * W * 0.42, Math.PI / 2, 0, 0);
+    k.add(new THREE.CylinderGeometry(drive * 0.45, drive * 0.45, 0.05, 6), livery.cab, wx, drive, side * W * 0.43, Math.PI / 2, 0, 0);
   }
-  if (big) for (const side of [-1, 1]) k.add(new THREE.CylinderGeometry(0.05, 0.05, 0.04, 8), PAL.iron, 0.52, 0.05, side * W * 0.42, Math.PI / 2, 0, 0);
-  for (const side of [-1, 1]) k.box(PAL.steel, big ? 0.72 : 0.36, 0.022, 0.02, big ? -0.09 : 0, hw - 0.01, side * W * 0.5);
+  if (big) for (const px of fast ? [0.34, 0.52] : [0.52]) for (const side of [-1, 1]) k.add(new THREE.CylinderGeometry(0.05, 0.05, 0.04, 8), PAL.iron, px, 0.05, side * W * 0.42, Math.PI / 2, 0, 0);
+  for (const side of [-1, 1]) k.box(PAL.steel, fast ? 0.42 : big ? 0.72 : 0.36, 0.022, 0.02, fast ? -0.19 : big ? -0.09 : 0, drive - 0.01, side * W * 0.5);
   // boiler, smokebox, domes, stack
-  const by = hw * 1.25 + 0.06 + bw;
+  const by = hw * 1.25 + 0.06 + bw + (fast ? 0.03 : 0);
   const bl = big ? 0.86 : 0.5, bx = big ? 0.16 : 0.12;
-  k.barrel(PAL.boiler, bw, bl, bx, by, 0, 12);
+  k.barrel(livery.boiler, bw, bl, bx, by, 0, 12);
   k.barrel(PAL.black, bw * 1.04, 0.13, bx + bl / 2 + 0.04, by, 0, 12);
   k.barrel(PAL.brass, bw * 1.045, 0.025, bx - bl * 0.18, by, 0, 12);
   k.barrel(PAL.brass, bw * 1.045, 0.025, bx + bl * 0.2, by, 0, 12);
-  k.cyl(PAL.black, 0.045, 0.2, bx + bl / 2 + 0.04, by + bw * 0.7, 0, 8, 0.07);
+  if (fast) { k.cyl(PAL.black, 0.035, 0.12, bx + bl / 2 + 0.04, by + bw * 0.7, 0, 8); k.cyl(PAL.black, 0.04, 0.13, bx + bl / 2 + 0.04, by + bw * 0.7 + 0.1, 0, 9, 0.1); }
+  else k.cyl(PAL.black, 0.045, 0.2, bx + bl / 2 + 0.04, by + bw * 0.7, 0, 8, 0.07);
   k.cyl(PAL.brass, 0.06, 0.11, bx + bl * 0.02, by + bw * 0.75, 0, 8, 0.045);
   k.cyl(PAL.copper, 0.045, 0.08, bx - bl * 0.26, by + bw * 0.8, 0, 8, 0.035);
-  if (!big) for (const side of [-1, 1]) k.box(PAL.boiler, 0.42, 0.17, 0.07, bx, by - 0.1, side * (bw + 0.02));
+  if (!big) for (const side of [-1, 1]) k.box(livery.boiler, 0.42, 0.17, 0.07, bx, by - 0.1, side * (bw + 0.02));
   // cylinders and pilot
   for (const side of [-1, 1]) k.barrel(PAL.black, 0.05, 0.16, bx + bl / 2 - 0.02, hw + 0.02, side * W * 0.5, 8);
-  k.add(new THREE.BoxGeometry(0.16, 0.1, W * 0.9), PAL.cab, L / 2 + 0.02, 0.07, 0, 0, 0, -0.5);
+  k.add(new THREE.BoxGeometry(fast ? 0.24 : 0.16, 0.1, W * 0.9), livery.cab, L / 2 + (fast ? 0.06 : 0.02), 0.07, 0, 0, 0, -0.5);
+  if (fast) k.box(PAL.brass, 0.09, 0.09, 0.09, bx + bl / 2 + 0.12, by + bw * 0.75, 0); // headlamp
   // cab
   const cx = big ? -0.48 : -0.3;
-  k.box(PAL.cab, 0.3, 0.3, W, cx, hw * 1.25 + 0.06, 0);
+  k.box(livery.cab, 0.3, 0.3, W, cx, hw * 1.25 + 0.06, 0);
   k.box(PAL.roof, 0.38, 0.03, W * 1.12, cx, hw * 1.25 + 0.36, 0);
   for (const side of [-1, 1]) k.box(PAL.window, 0.12, 0.09, 0.012, cx + 0.03, hw * 1.25 + 0.2, side * W * 0.505);
   if (!big) k.box(PAL.black, 0.14, 0.2, W * 0.9, cx - 0.2, hw * 1.25 + 0.06, 0); // coal bunker
@@ -137,14 +144,14 @@ export function makeLoco(kind: string): THREE.Group {
   if (big) {
     const t = new Kit();
     t.box(PAL.black, 0.56, 0.05, W * 0.86, 0, 0.1, 0);
-    t.box(PAL.boiler, 0.54, 0.2, W * 0.92, 0, 0.15, 0);
+    t.box(fast ? livery.cab : livery.boiler, 0.54, 0.2, W * 0.92, 0, 0.15, 0);
     t.box(PAL.coal, 0.3, 0.06, W * 0.7, 0.08, 0.35, 0);
     for (const wx of [-0.17, 0.17]) for (const side of [-1, 1]) t.add(new THREE.CylinderGeometry(0.055, 0.055, 0.04, 8), PAL.iron, wx, 0.055, side * W * 0.42, Math.PI / 2, 0, 0);
     const tender = t.build(MAT.solid);
     tender.position.x = -1.06;
     g.add(tender);
   }
-  g.userData.stack = new THREE.Vector3(bx + bl / 2 + 0.04, by + bw * 0.7 + 0.22, 0);
+  g.userData.stack = new THREE.Vector3(bx + bl / 2 + 0.04, by + bw * 0.7 + (fast ? 0.26 : 0.22), 0);
   g.userData.length = big ? 2.2 : 1.1;
   return g;
 }

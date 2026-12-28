@@ -35,6 +35,8 @@ const days = (n) => S((n) => window.__ml.advanceDays(n), n);
 console.log('1. Begin in the city');
 await page.goto(URL);
 await page.getByRole('button', { name: 'New Venture' }).click();
+await page.getByRole('radio', { name: 'Free Build' }).click();
+await page.getByRole('button', { name: 'Open the books' }).click();
 await page.waitForFunction(() => !!window.__ml?.state);
 await page.waitForTimeout(1200);
 let s = await state();

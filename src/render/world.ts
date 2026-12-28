@@ -5,14 +5,21 @@ import { findPath, pathPoints } from '../sim/rail';
 import { cumulative } from '../sim/route';
 import { heightAt } from '../sim/terrain';
 import { cargoTons, tripPose } from '../sim/trains';
+import { canSee, hasSeen } from '../sim/frontier/fog';
+import { mark } from '../sim/frontier/refs';
+import { OUTLAW, PLAYER } from '../sim/frontier/types';
 import type { GameState, TrackPoint, Train, Trip } from '../sim/types';
 import { K_BRIDGE, K_TUNNEL } from '../sim/types';
 import { ci } from '../sim/worldgen';
 import { Kit, MAT, PAL, VS, makeCity, makeClaimMarker, makeLoco, makeMill, makeMine, makePile, makePlatform, makeRailhead, makeWagon, setPile, setWagonLoad } from './kit';
-import { TerrainView } from './terrainView';
+import { Fog, SHEET } from './fog';
+import { coachGeometry, makeBreak, makeRuin, poleGeometry, sideCss } from './frontierKit';
+import { FrontierView } from './frontierView';
+import { TerrainView, groundColor } from './terrainView';
 
 const N = WORLD.size;
 const WAGON_LEN = 0.8;
+const MAP_WOOD = new THREE.Color(PAL.pine);
 
 export interface Preview {
   route?: { pts: TrackPoint[]; valid: boolean; way: Array<{ x: number; z: number }> } | null;
@@ -24,12 +31,12 @@ export interface Preview {
   select?: { x: number; z: number; r: number } | null;
 }
 
-interface TrainView { group: THREE.Group; loco: THREE.Group; wagons: THREE.Group[]; kind: string; lastTrip: Trip | null; lastInbound: boolean; pos: THREE.Vector3; smoke: number }
+interface TrainView { group: THREE.Group; loco: THREE.Group; wagons: THREE.Group[]; coaches: THREE.Mesh[]; kind: string; lastTrip: Trip | null; lastInbound: boolean; pos: THREE.Vector3; smoke: number }
 
 /** Soft round particles for smoke, steam and dust. */
 class Puffs {
   points: THREE.Points;
-  private max = 700; private n = 0; private frames = 32;
+  private max = 1100; private n = 0; private frames = 32;
   private pos = new Float32Array(this.max * 3); private vel = new Float32Array(this.max * 3);
   private age = new Float32Array(this.max); private life = new Float32Array(this.max);
   private size = new Float32Array(this.max); private grow = new Float32Array(this.max);
@@ -99,8 +106,9 @@ class Puffs {
 export class World {
   renderer: THREE.WebGLRenderer;
   scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(28, 1, 0.5, 600);
+  camera = new THREE.PerspectiveCamera(28, 1, 0.5, 1000);
   private terrain: TerrainView;
+  readonly fog: Fog; readonly frontier: FrontierView;
   private sun = new THREE.DirectionalLight(0xfff0d8, 2.15);
   private track = new THREE.Group(); private jobTrack = new THREE.Group(); private structures = new THREE.Group(); private overlay = new THREE.Group();
   private trainViews = new Map<number, TrainView>();
@@ -126,7 +134,7 @@ export class World {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.NoToneMapping;
     this.scene.background = new THREE.Color(PAL.table);
-    this.scene.fog = new THREE.Fog(PAL.table, 150, 420);
+    this.scene.fog = new THREE.Fog(PAL.table, 230, 620);
 
     this.scene.add(new THREE.HemisphereLight(0xe8eef2, 0xa08a6c, 1.25));
     this.sun.castShadow = true;
@@ -134,17 +142,19 @@ export class World {
     this.sun.shadow.bias = -0.0006; this.sun.shadow.normalBias = 0.04;
     this.scene.add(this.sun, this.sun.target);
 
-    const table = new THREE.Mesh(new THREE.PlaneGeometry(900, 900), new THREE.MeshLambertMaterial({ color: PAL.table }));
+    const table = new THREE.Mesh(new THREE.PlaneGeometry(1600, 1600), new THREE.MeshLambertMaterial({ color: PAL.table }));
     table.rotation.x = -Math.PI / 2; table.position.set(N / 2, -3.22, N / 2); table.receiveShadow = true;
     this.scene.add(table);
 
-    this.terrain = new TerrainView(s);
-    this.scene.add(this.terrain.group, this.track, this.jobTrack, this.structures, this.overlay, this.puffs.points);
+    this.fog = new Fog(s);
+    this.terrain = new TerrainView(s, this.fog);
+    this.frontier = new FrontierView(s, this.fog, (x, y, z, o) => this.puffs.emit(x, y, z, o), (g, lines, o) => this.buildTrack(g, lines, o));
+    this.scene.add(this.terrain.group, this.frontier.group, this.track, this.jobTrack, this.structures, this.overlay, this.puffs.points);
     this.resize();
   }
 
   setState(s: GameState) {
-    this.s = s; this.terrain.setState(s);
+    this.s = s; this.fog.setState(s); this.terrain.setState(s); this.frontier.setState(s); this.mapRev = -1; this.veilRev = -1; this.pings = []; this.track.userData.key = undefined;
     this.rev = { track: -1, structures: -1, jobs: '' };
     for (const v of this.trainViews.values()) this.scene.remove(v.group);
     this.trainViews.clear();
@@ -168,7 +178,12 @@ export class World {
   }
 
   // ───────────────────────────── camera ─────────────────────────────
-  private ground(x: number, z: number) { return heightAt(this.s, THREE.MathUtils.clamp(x, 0, N), THREE.MathUtils.clamp(z, 0, N)) * VS; }
+  /** The surface as drawn: the land where it is known, the blank sheet where it is not. */
+  private ground(x: number, z: number) {
+    x = THREE.MathUtils.clamp(x, 0, N); z = THREE.MathUtils.clamp(z, 0, N);
+    const up = this.fog.risen(x, z);
+    return up <= 0 ? SHEET : SHEET + (heightAt(this.s, x, z) * VS - SHEET) * up;
+  }
   pan(dxPx: number, dyPx: number) {
     const k = (this.cam.dist * 0.00115 * 900) / (this.renderer.domElement.clientHeight || 900);
     const c = Math.cos(this.cam.yaw), s = Math.sin(this.cam.yaw);
@@ -182,7 +197,7 @@ export class World {
     this.cam.x += (right * c - fwd * s) * k; this.cam.z += (-right * s - fwd * c) * k;
     this.clampCam(); this.cam.follow = null; this.camGoal = null;
   }
-  zoom(factor: number) { this.cam.dist = THREE.MathUtils.clamp(this.cam.dist * factor, 7, 260); }
+  zoom(factor: number) { this.cam.dist = THREE.MathUtils.clamp(this.cam.dist * factor, 7, 340); }
   rotate(dyaw: number, dpitch = 0) { if (this.camGoal) { delete this.camGoal.yaw; delete this.camGoal.pitch; } this.cam.yaw += dyaw; this.cam.pitch = THREE.MathUtils.clamp(this.cam.pitch + dpitch, 0.38, 1.35); }
   focus(x: number, z: number, dist?: number) { this.camGoal = { x, z, dist }; this.cam.follow = null; }
   /** Ground distance one screen pixel covers at the middle of the view. */
@@ -212,7 +227,7 @@ export class World {
       const ex = (x0 + x1) / 2 - (inset.left + safeW / 2), ey = (y0 + y1) / 2 - (inset.top + safeH / 2);
       x += cy * ex * cpp + (sy * ey * cpp) / Math.sin(pitch); z += -sy * ex * cpp + (cy * ey * cpp) / Math.sin(pitch);
       const scale = Math.max((x1 - x0) / safeW, (y1 - y0) / safeH, 0.02);
-      dist = THREE.MathUtils.clamp(dist * (pass < 9 ? scale : 1), 16, 300);
+      dist = THREE.MathUtils.clamp(dist * (pass < 9 ? scale : 1), 16, 380);
     }
     x = THREE.MathUtils.clamp(x, -4, N + 4); z = THREE.MathUtils.clamp(z, -4, N + 4);
     this.cam.follow = null;
@@ -253,13 +268,14 @@ export class World {
     this.ndc.set(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
     this.ray.setFromCamera(this.ndc, this.camera);
     const o = this.ray.ray.origin, d = this.ray.ray.direction;
-    let prev = 0;
-    for (let t = 2; t < 420; t += 0.35) {
+    // nothing in the valley stands higher than this, so the ray can skip the air above it
+    let prev = Math.max(0, (16 - o.y) / Math.min(-1e-4, d.y)) - 0.5;
+    for (let t = Math.max(2, prev); t < 700; t += 0.35) {
       const x = o.x + d.x * t, y = o.y + d.y * t, z = o.z + d.z * t;
       if (x < 0 || z < 0 || x > N || z > N) { prev = t; continue; }
-      if (y <= heightAt(this.s, x, z) * VS) {
+      if (y <= this.ground(x, z)) {
         let lo = prev, hi = t;
-        for (let i = 0; i < 8; i++) { const m = (lo + hi) / 2; const mx = o.x + d.x * m, mz = o.z + d.z * m; if (o.y + d.y * m <= heightAt(this.s, THREE.MathUtils.clamp(mx, 0, N), THREE.MathUtils.clamp(mz, 0, N)) * VS) hi = m; else lo = m; }
+        for (let i = 0; i < 8; i++) { const m = (lo + hi) / 2; const mx = o.x + d.x * m, mz = o.z + d.z * m; if (o.y + d.y * m <= this.ground(mx, mz)) hi = m; else lo = m; }
         return { x: THREE.MathUtils.clamp(o.x + d.x * hi, 0, N), z: THREE.MathUtils.clamp(o.z + d.z * hi, 0, N) };
       }
       prev = t;
@@ -276,7 +292,8 @@ export class World {
   trainPos(id: number): { x: number; z: number } | null { const v = this.trainViews.get(id); return v ? { x: v.pos.x, z: v.pos.z } : null; }
 
   // ───────────────────────────── track ─────────────────────────────
-  private buildTrack(group: THREE.Group, lines: TrackPoint[][], opts: { steel: boolean }) {
+  private buildTrack(group: THREE.Group, lines: TrackPoint[][], opts: { steel: boolean; wear?: (m: THREE.Material) => THREE.Material }) {
+    const wear = opts.wear ?? ((m: THREE.Material) => m);
     for (const c of [...group.children]) { group.remove(c); (c as THREE.Mesh).geometry?.dispose(); }
     const ballast: number[] = [], rails: number[] = [], deck: number[] = [];
     const ties: THREE.Matrix4[] = [], posts: THREE.Matrix4[] = [], portals: THREE.Matrix4[] = [];
@@ -329,13 +346,13 @@ export class World {
     const mesh = (arr: number[], color: number, shadow = true) => {
       if (!arr.length) return;
       const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3)); g.computeVertexNormals();
-      const me = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color, flatShading: true, side: THREE.DoubleSide }));
+      const me = new THREE.Mesh(g, wear(new THREE.MeshLambertMaterial({ color, flatShading: true, side: THREE.DoubleSide })));
       me.receiveShadow = true; me.castShadow = shadow; group.add(me);
     };
     mesh(ballast, PAL.ballast, false); mesh(deck, PAL.timber); mesh(rails, opts.steel ? PAL.steel : PAL.iron, false);
     const inst = (geo: THREE.BufferGeometry, color: number, mats: THREE.Matrix4[]) => {
       if (!mats.length) return;
-      const im = new THREE.InstancedMesh(geo, new THREE.MeshLambertMaterial({ color, flatShading: true }), mats.length);
+      const im = new THREE.InstancedMesh(geo, wear(new THREE.MeshLambertMaterial({ color, flatShading: true })), mats.length);
       mats.forEach((mm, i) => im.setMatrixAt(i, mm));
       im.castShadow = true; im.receiveShadow = true; im.frustumCulled = false; group.add(im);
     };
@@ -346,19 +363,21 @@ export class World {
       k.box(PAL.stone, 0.16, 0.74, 0.14, 0, 0, -0.42); k.box(PAL.stone, 0.16, 0.74, 0.14, 0, 0, 0.42); k.box(PAL.stone, 0.2, 0.16, 1.0, 0, 0.72, 0);
       k.box(PAL.black, 0.5, 0.74, 0.72, 0.28, 0, 0);
       inst(k.geometry(), 0xffffff, portals);
-      (group.children[group.children.length - 1] as THREE.InstancedMesh).material = MAT.solid;
+      if (!opts.wear) (group.children[group.children.length - 1] as THREE.InstancedMesh).material = MAT.solid;
     }
   }
 
   private syncTrack() {
     const s = this.s;
     if (this.rev.track !== s.rev.track) {
-      const key = s.edges.map((e) => e.id).join(',') + (s.upgrades.steel_rails ? 's' : '');
+      const key = s.edges.map((e) => e.id + (e.cut ? `c${e.cut.i}` : '')).join(',') + (s.upgrades.steel_rails ? 's' : '') + (s.upgrades.telegraph ? 't' : '');
       if ((this.track.userData.key ?? '') !== key || this.rev.track < 0) {
         const yard: TrackPoint[] = [];
         const n0 = s.nodes.find((n) => n.id === s.city.node)!;
         for (let x = n0.x - 5.5; x <= n0.x + 1e-6; x += 0.5) yard.push({ x, z: n0.z, h: n0.h, k: 0 });
         this.buildTrack(this.track, [yard, ...s.edges.map((e) => e.pts)], { steel: !!s.upgrades.steel_rails });
+        for (const e of s.edges) if (e.cut) { const p = e.pts[e.cut.i], q = e.pts[Math.min(e.pts.length - 1, e.cut.i + 1)], b = makeBreak(); b.position.set(p.x, p.h * VS, p.z); b.rotation.y = Math.atan2(-(q.z - p.z), q.x - p.x); this.track.add(b); }
+        if (s.upgrades.telegraph) this.stringWire();
         this.track.userData.key = key;
       }
       this.rev.track = s.rev.track;
@@ -385,6 +404,27 @@ export class World {
     }
   }
 
+  /** Poles and two wires beside every mile the company owns. */
+  private stringWire() {
+    const poles: THREE.Matrix4[] = [], wire: number[] = [], up = new THREE.Vector3(0, 1, 0);
+    for (const e of this.s.edges) {
+      let last: THREE.Vector3[] | null = null;
+      for (let i = 2; i < e.pts.length; i += 5) {
+        const p = e.pts[i], a = e.pts[i - 1]; if (p.k === K_TUNNEL) { last = null; continue; }
+        let tx = p.x - a.x, tz = p.z - a.z; const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l;
+        const x = p.x - tz * 0.8, z = p.z + tx * 0.8, y = p.k === K_BRIDGE ? p.h * VS : heightAt(this.s, THREE.MathUtils.clamp(x, 0, N), THREE.MathUtils.clamp(z, 0, N)) * VS;
+        poles.push(new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), new THREE.Quaternion().setFromAxisAngle(up, Math.atan2(-tz, tx)), new THREE.Vector3(1, 1, 1)));
+        const ends = [-0.14, 0.14].map((o) => new THREE.Vector3(x - tz * o, y + 1.08, z + tx * o));
+        if (last) last.forEach((v, k) => { const mid = v.clone().add(ends[k]).multiplyScalar(0.5); mid.y -= 0.09; wire.push(...v.toArray(), ...mid.toArray(), ...mid.toArray(), ...ends[k].toArray()); });
+        last = ends;
+      }
+    }
+    if (!poles.length) return;
+    const im = new THREE.InstancedMesh(poleGeometry(), MAT.solid, poles.length); poles.forEach((m, i) => im.setMatrixAt(i, m)); im.castShadow = true; im.frustumCulled = false;
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(wire, 3));
+    this.track.add(im, new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x2a2a28, transparent: true, opacity: 0.55 })));
+  }
+
   // ───────────────────────────── structures ─────────────────────────────
   private syncStructures() {
     const s = this.s;
@@ -399,25 +439,27 @@ export class World {
     const mt = s.upgrades.steam_drills ? 1 : 0, lt = s.upgrades.second_battery ? 1 : 0;
     for (const m of s.mines) {
       const dep = s.deposits.find((d) => d.id === m.deposit)!;
+      if (m.wrecked) { place(makeRuin(), m.x, m.z, m.id % 6); continue; }
       const mm = makeMine(mt, m.exhausted);
       // the adit faces into the hill
       const gx = heightAt(s, m.x + 2, m.z) - heightAt(s, m.x - 2, m.z), gz = heightAt(s, m.x, m.z + 2) - heightAt(s, m.x, m.z - 2);
       const ry = Math.atan2(gz, -gx);
       place(mm.group, m.x, m.z, ry);
       if (mm.stack) this.stacks.push(mm.stack.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), ry).add(mm.group.position));
-      const pile = makePile(dep.resource === 'coal' ? PAL.coal : dep.resource === 'silver' ? 0x8f969a : PAL.ore);
+      const pile = makePile(dep.resource === 'coal' ? PAL.coal : dep.resource === 'silver' ? 0x8f969a : dep.resource === 'copper' ? 0xa86b4a : PAL.ore);
       const off = new THREE.Vector3(0.75, 0, 0.35).applyAxisAngle(new THREE.Vector3(0, 1, 0), ry);
       pile.position.set(m.x + off.x, heightAt(s, m.x, m.z) * VS + 0.2, m.z + off.z);
       this.structures.add(pile); this.piles.set('mine' + m.id, pile);
     }
     for (const l of s.mills) {
+      if (l.wrecked) { place(makeRuin(), l.x, l.z, l.id % 6); continue; }
       const mine = s.mines.find((m) => m.id === l.mine);
       const ml = makeMill(lt);
       const ry = mine ? Math.atan2(-(mine.z - l.z), mine.x - l.x) + Math.PI : 0;
       place(ml.group, l.x, l.z, ry);
       this.stacks.push(ml.stack.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), ry).add(ml.group.position));
       const dep = mine ? s.deposits.find((d) => d.id === mine.deposit) : null;
-      const pile = makePile(dep?.resource === 'silver' ? PAL.silver : PAL.conc);
+      const pile = makePile(dep?.resource === 'silver' ? PAL.silver : dep?.resource === 'copper' ? 0xcf8256 : PAL.conc);
       const off = new THREE.Vector3(1.25, 0, 0.1).applyAxisAngle(new THREE.Vector3(0, 1, 0), ry);
       pile.position.set(l.x + off.x, heightAt(s, l.x, l.z) * VS + 0.16, l.z + off.z);
       this.structures.add(pile); this.piles.set('mill' + l.id, pile);
@@ -434,8 +476,8 @@ export class World {
       place(makePlatform(), st.x, st.z, ry, node?.h);
     }
     for (const d of s.deposits) {
-      if (!d.discovered) continue;
-      const col = d.resource === 'gold' ? PAL.gold : d.resource === 'silver' ? PAL.silver : PAL.coal;
+      if (!d.discovered || d.holder != null) continue;
+      const col = d.resource === 'gold' ? PAL.gold : d.resource === 'silver' ? PAL.silver : d.resource === 'copper' ? PAL.copper : PAL.coal;
       if (!s.mines.some((m) => m.deposit === d.id)) place(makeClaimMarker(col, d.owned), d.x, d.z);
     }
   }
@@ -454,6 +496,7 @@ export class World {
     return { trip: { pts, cum, length: cum[cum.length - 1], edges: [], dist: 0, prev: 0 }, atEnd: atPlatform || !(path && path.steps.length) };
   }
 
+  private coach: THREE.BufferGeometry | null = null;
   private syncTrains(alpha: number, dt: number) {
     const s = this.s;
     for (const [id, v] of this.trainViews) if (!s.trains.some((t) => t.id === id) || s.trains.find((t) => t.id === id)!.loco !== v.kind) { this.scene.remove(v.group); this.trainViews.delete(id); }
@@ -461,12 +504,18 @@ export class World {
       let v = this.trainViews.get(t.id);
       if (!v) {
         const group = new THREE.Group(); const loco = makeLoco(t.loco); loco.rotation.order = 'YZX'; group.add(loco);
-        v = { group, loco, wagons: [], kind: t.loco, lastTrip: null, lastInbound: false, pos: new THREE.Vector3(), smoke: 0 };
+        v = { group, loco, wagons: [], coaches: [], kind: t.loco, lastTrip: null, lastInbound: false, pos: new THREE.Vector3(), smoke: 0 };
         this.trainViews.set(t.id, v); this.scene.add(group);
       }
+      // a wrecked engine is in the shops, out of sight
+      v.group.visible = !t.shop;
+      if (t.shop) { v.lastTrip = null; continue; }
+      const express = !!s.stations.find((q) => q.id === t.dest)?.town;
       const n = Math.min(10, t.trip || t.phase === 'loading' || t.phase === 'unloading' ? t.consist : Math.max(t.consist, Math.min(t.wagons, 10)));
       while (v.wagons.length < n) { const w = makeWagon(); w.rotation.order = 'YZX'; v.wagons.push(w); v.group.add(w); }
-      v.wagons.forEach((w, i) => (w.visible = i < n));
+      v.wagons.forEach((w, i) => (w.visible = i < n && !express));
+      while (express && v.coaches.length < n) { const c = new THREE.Mesh(this.coach ??= coachGeometry(PAL.cab), MAT.solid); c.castShadow = true; c.rotation.order = 'YZX'; v.coaches.push(c); v.group.add(c); }
+      v.coaches.forEach((c, i) => (c.visible = i < n && express));
       let trip: Trip, d: number, inbound: boolean;
       if (t.trip) { trip = t.trip; d = trip.prev + (trip.dist - trip.prev) * alpha; inbound = t.phase === 'inbound'; v.lastTrip = trip; v.lastInbound = inbound; }
       else if (v.lastTrip) { trip = v.lastTrip; d = trip.length; inbound = v.lastInbound; }
@@ -487,12 +536,16 @@ export class World {
         return p;
       };
       v.loco.visible = true;
-      const lp = setV(v.loco, cityEnd + locoLen * (v.kind === 'consolidation' ? 0.68 : 0.5));
+      const lp = setV(v.loco, cityEnd + locoLen * (v.kind === 'tank' ? 0.5 : 0.68));
       v.pos.set(lp.x, lp.h * VS, lp.z);
       const tons = cargoTons(t), per = n > 0 ? tons / (n * 12) : 0;
       let cargoColor = PAL.ore;
       for (const [c, qn] of Object.entries(t.cargo)) if ((qn ?? 0) > 0.01) cargoColor = new THREE.Color(COMMODITIES[c as CommodityId].color).getHex();
-      for (let i = 0; i < n; i++) { const w = v.wagons[i]; w.visible = true; setV(w, cityEnd + locoLen + WAGON_LEN * (i + 0.5)); setWagonLoad(w, per, cargoColor); }
+      for (let i = 0; i < n; i++) {
+        const back = cityEnd + locoLen + WAGON_LEN * (i + 0.5);
+        if (express) { v.coaches[i].visible = true; setV(v.coaches[i], back); continue; }
+        const w = v.wagons[i]; w.visible = true; setV(w, back); setWagonLoad(w, per, cargoColor);
+      }
       // exhaust: working hard when moving, a lazy wisp when standing
       if (v.loco.visible) {
         const moving = !!t.trip;
@@ -511,7 +564,7 @@ export class World {
     for (const m of s.mines) { const p = this.piles.get('mine' + m.id); if (p) setPile(p, m.stock / mineTier(s).capacity, 1.5); }
     for (const l of s.mills) { const p = this.piles.get('mill' + l.id); if (p) setPile(p, l.stock / millTier(s).capacity, 0.9); }
     // chimneys: the city always breathes; works smoke only while they run
-    const active = s.mills.some((l) => l.active) || s.mines.some((m) => m.active && !m.exhausted);
+    const active = s.mills.some((l) => l.active && !l.wrecked) || s.mines.some((m) => m.active && !m.exhausted && !m.wrecked);
     this.time += dt;
     if (Math.floor(this.time * 3) !== Math.floor((this.time - dt) * 3)) {
       this.stacks.forEach((p, i) => {
@@ -527,7 +580,8 @@ export class World {
   }
 
   /** A burst of dust or a blast, driven by simulation events. */
-  burst(kind: 'dig' | 'blast' | 'build' | 'sale', x: number, z: number) {
+  burst(kind: 'dig' | 'blast' | 'build' | 'sale' | 'wreck', x: number, z: number) {
+    if (kind === 'wreck') { for (let i = 0; i < 26; i++) { const a = Math.random() * 6.28, q = Math.random(); this.puffs.emit(x + Math.cos(a) * q * 1.2, this.ground(x, z) + 0.2 + Math.random() * 0.6, z + Math.sin(a) * q * 1.2, { vx: Math.cos(a) * 0.9, vz: Math.sin(a) * 0.9, vy: 1.6 + Math.random() * 1.8, life: i < 9 ? 0.8 : 3.4, size: 0.4, grow: i < 9 ? 0.9 : 1.9, tint: i < 9 ? 0xffb04a : 0xffffff, shade: i < 9 ? 1 : 0.24, alpha: 0.8 }); } kind = 'blast'; }
     const y = this.ground(x, z);
     const n = kind === 'blast' ? 26 : kind === 'sale' ? 14 : 9;
     for (let i = 0; i < n; i++) {
@@ -610,12 +664,14 @@ export class World {
   // ───────────────────────────── frame ─────────────────────────────
   frame(alpha: number, dt: number) {
     const s = this.s;
+    this.fog.update(dt);
     this.terrain.applyDirty();
     this.terrain.syncTrees();
     this.syncTrack();
     this.syncStructures();
     this.syncTrains(alpha, dt);
     this.syncWorks(dt);
+    this.frontier.update(alpha, dt);
     this.syncPreview();
     this.puffs.update(dt);
     this.updateCamera(dt);
@@ -634,43 +690,75 @@ export class World {
       this.mapRev = s.rev.terrain + s.rev.trees;
       const cv = this.mapBase ?? document.createElement('canvas'); cv.width = N; cv.height = N;
       const c2 = cv.getContext('2d')!; const img = c2.createImageData(N, N);
-      const col = new THREE.Color(), a = new THREE.Color(PAL.grassLow), b = new THREE.Color(PAL.grassHigh), rk = new THREE.Color(PAL.rock), pale = new THREE.Color(PAL.snow), fo = new THREE.Color(0x56805a), wa = new THREE.Color(PAL.water), ea = new THREE.Color(PAL.earth);
+      const col = new THREE.Color();
       for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) {
-        const i = z * (N + 1) + x, h = s.height[i];
-        if (s.water[ci(x, z)]) col.copy(wa);
-        else if (s.soil[i] < 0.22) col.copy(rk).lerp(pale, THREE.MathUtils.clamp((h - 20) / 22, 0, 1));
-        else if (Math.abs(h - s.baseHeight[i]) > 0.15) col.copy(ea);
-        else { col.copy(a).lerp(b, THREE.MathUtils.clamp((h - 4) / 14, 0, 1)); if (s.forest[ci(x, z)]) col.lerp(fo, 0.75); }
-        const shade = 1 + THREE.MathUtils.clamp((s.height[i] - s.height[Math.min(i + 1, s.height.length - 1)]) * 0.12, -0.25, 0.25);
+        const i = z * (N + 1) + x;
+        groundColor(s, x, z, col); if (s.forest[ci(x, z)]) col.lerp(MAP_WOOD, 0.4);
+        // drawn like an engraved map: lit from the north-west
+        const shade = 1 + THREE.MathUtils.clamp((s.height[i] - s.height[Math.min(i + N + 2, s.height.length - 1)]) * -0.16, -0.3, 0.3);
+        col.multiplyScalar(shade).convertLinearToSRGB();
         const o = (z * N + x) * 4;
-        img.data[o] = Math.min(255, col.r * 255 * shade); img.data[o + 1] = Math.min(255, col.g * 255 * shade); img.data[o + 2] = Math.min(255, col.b * 255 * shade); img.data[o + 3] = 255;
+        img.data[o] = Math.min(255, col.r * 255); img.data[o + 1] = Math.min(255, col.g * 255); img.data[o + 2] = Math.min(255, col.b * 255); img.data[o + 3] = 255;
       }
       c2.putImageData(img, 0, 0); this.mapBase = cv;
     }
-    const k = size / N;
+    const k = size / N, f = s.frontier, war = f.mode === 'war';
     ctx.imageSmoothingEnabled = true;
     ctx.clearRect(0, 0, size, size);
     ctx.drawImage(this.mapBase, 0, 0, size, size);
-    const line = (pts: TrackPoint[], color: string, w: number, upTo = Infinity, cum?: number[]) => {
+    if (war) ctx.drawImage(this.mapVeil(), 0, 0, size, size);
+    const line = (pts: TrackPoint[], color: string, w: number, upTo = Infinity, cum?: number[], veil = false) => {
       ctx.strokeStyle = color; ctx.lineWidth = w; ctx.beginPath();
-      pts.forEach((p, i) => { if (cum && cum[i] > upTo) return; if (i === 0) ctx.moveTo(p.x * k, p.z * k); else ctx.lineTo(p.x * k, p.z * k); });
+      let pen = false;
+      for (let i = 0; i < pts.length; i += i < pts.length - 2 ? 2 : 1) { const p = pts[i]; if (cum && cum[i] > upTo) break; if (veil && !hasSeen(s, p.x, p.z)) { pen = false; continue; } if (pen) ctx.lineTo(p.x * k, p.z * k); else ctx.moveTo(p.x * k, p.z * k); pen = true; }
       ctx.stroke();
     };
-    for (const j of s.jobs) { ctx.setLineDash([3, 3]); line(j.pts, 'rgba(255,255,255,.75)', 1.2); ctx.setLineDash([]); line(j.pts, '#231f1c', 2, j.progress, j.cum); }
-    for (const e of s.edges) line(e.pts, '#231f1c', 2);
-    const dot = (x: number, z: number, r: number, fill: string, stroke = '#231f1c') => { ctx.beginPath(); ctx.arc(x * k, z * k, r, 0, 6.2832); ctx.fillStyle = fill; ctx.fill(); ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke(); };
+    const ink = '#12241c';
+    for (const r of f.rivals) for (const l of r.lines) { line(l.pts, ink, 3.4, l.done ? Infinity : l.progress, l.cum, true); line(l.pts, sideCss(r.id), 1.8, l.done ? Infinity : l.progress, l.cum, true); }
+    for (const j of s.jobs) { ctx.setLineDash([3, 3]); line(j.pts, 'rgba(255,255,255,.75)', 1.2); ctx.setLineDash([]); line(j.pts, ink, 2, j.progress, j.cum); }
+    for (const e of s.edges) { line(e.pts, ink, war ? 3.4 : 2); if (war) line(e.pts, '#f4ead0', 1.6); }
+    const dot = (x: number, z: number, r: number, fill: string, stroke = ink) => { ctx.beginPath(); ctx.arc(x * k, z * k, r, 0, 6.2832); ctx.fillStyle = fill; ctx.fill(); ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke(); };
+    const plot = (x: number, z: number, r: number, fill: string, stroke = ink) => { ctx.fillStyle = fill; ctx.fillRect(x * k - r, z * k - r, r * 2, r * 2); ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.strokeRect(x * k - r, z * k - r, r * 2, r * 2); };
     for (const d of s.deposits) {
-      if (d.discovered) dot(d.x, d.z, 3.4, d.resource === 'gold' ? '#e0b23a' : d.resource === 'silver' ? '#d5dbdf' : '#2a2826', d.owned ? '#231f1c' : '#ffffff');
+      if (d.discovered) dot(d.x, d.z, 3.4, d.resource === 'gold' ? '#e0b23a' : d.resource === 'silver' ? '#d5dbdf' : d.resource === 'copper' ? '#cf7d4c' : '#2a2826', d.holder != null ? sideCss(d.holder) : d.owned ? ink : '#ffffff');
       else if (d.rumor) { ctx.beginPath(); ctx.arc(d.rumor.x * k, d.rumor.z * k, d.rumor.r * k, 0, 6.2832); ctx.setLineDash([2, 3]); ctx.strokeStyle = 'rgba(255,255,255,.8)'; ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]); }
     }
-    ctx.fillStyle = '#7b2f25'; ctx.strokeStyle = '#f4ecd8'; ctx.lineWidth = 1; ctx.fillRect(s.city.x * k - 4, s.city.z * k - 4, 8, 8); ctx.strokeRect(s.city.x * k - 4, s.city.z * k - 4, 8, 8);
-    for (const st of s.stations) if (!st.city) { ctx.fillStyle = '#f4ecd8'; ctx.fillRect(st.x * k - 2.5, st.z * k - 2.5, 5, 5); ctx.strokeStyle = '#231f1c'; ctx.strokeRect(st.x * k - 2.5, st.z * k - 2.5, 5, 5); }
-    for (const v of this.trainViews.values()) dot(v.pos.x, v.pos.z, 2.6, '#c8442f', '#ffffff');
-    // view marker
-    ctx.strokeStyle = 'rgba(255,255,255,.95)'; ctx.lineWidth = 1.2;
-    const r = this.cam.dist * 0.32 * k;
-    ctx.beginPath(); ctx.arc(this.cam.x * k, this.cam.z * k, Math.max(4, r), 0, 6.2832); ctx.stroke();
+    for (const t of f.towns) if (hasSeen(s, t.x, t.z)) plot(t.x, t.z, 3.2, t.holder == null ? '#f4ead0' : sideCss(t.holder));
+    for (const r of f.rivals) if (!r.fallen && hasSeen(s, r.x, r.z)) plot(r.x, r.z, 4.6, sideCss(r.id), '#f4ead0');
+    for (const h of f.hideouts) if (h.found && !h.dead) { const x = h.x * k, y = h.z * k; ctx.beginPath(); ctx.moveTo(x, y - 4.5); ctx.lineTo(x + 4.5, y + 3.5); ctx.lineTo(x - 4.5, y + 3.5); ctx.closePath(); ctx.fillStyle = sideCss(OUTLAW); ctx.fill(); ctx.strokeStyle = ink; ctx.stroke(); }
+    plot(s.city.x, s.city.z, 4, '#7b2f25', '#f4ecd8');
+    for (const st of s.stations) if (!st.city) plot(st.x, st.z, 2.2, '#f4ecd8');
+    for (const p of f.posts) if (p.faction === PLAYER) plot(p.x, p.z, 2.2, sideCss(PLAYER));
+    for (const [id, v] of this.trainViews) if (!s.trains.find((t) => t.id === id)?.shop) dot(v.pos.x, v.pos.z, 2.6, '#c8442f', '#ffffff');
+    for (const u of f.units) if (u.faction === PLAYER || canSee(s, u.x, u.z)) dot(u.x, u.z, 2, sideCss(u.faction));
+    // what the screen shows, laid on the ground
+    const corners: Array<[number, number]> = [];
+    for (const [nx, ny] of [[-1, 1], [1, 1], [1, -1], [-1, -1]]) {
+      this.ndc.set(nx, ny); this.ray.setFromCamera(this.ndc, this.camera);
+      const o = this.ray.ray.origin, d = this.ray.ray.direction, t = Math.min(900, (SHEET - o.y) / Math.min(-0.05, d.y));
+      corners.push([(o.x + d.x * t) * k, (o.z + d.z * t) * k]);
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,.95)'; ctx.lineWidth = 1.3; ctx.beginPath(); corners.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.stroke();
+    for (const p of this.pings) { const t = (this.time - p.at) % 1.1 / 1.1; if (this.time - p.at > 6) continue; ctx.beginPath(); ctx.arc(p.x * k, p.z * k, 3 + t * 15, 0, 6.2832); ctx.strokeStyle = `rgba(243,120,90,${1 - t})`; ctx.lineWidth = 2; ctx.stroke(); }
   }
+  /** The survey sheet over the overview map: solid where nobody has been, a shade where nobody is watching. */
+  private veil: HTMLCanvasElement | null = null; private veilRev = -1;
+  private mapVeil(): HTMLCanvasElement {
+    const f = this.s.frontier, cv = (this.veil ??= document.createElement('canvas'));
+    if (this.veilRev === f.fogRev && cv.width === N) return cv;
+    this.veilRev = f.fogRev; cv.width = N; cv.height = N;
+    const c2 = cv.getContext('2d')!, img = c2.createImageData(N, N);
+    for (let i = 0; i < N * N; i++) { const o = i * 4; img.data[o] = 20; img.data[o + 1] = 51; img.data[o + 2] = 39; img.data[o + 3] = f.explored[i] ? (f.visible[i] ? 0 : 120) : 255; }
+    c2.putImageData(img, 0, 0);
+    return cv;
+  }
+  /** Places where something has just gone wrong. */
+  pings: Array<{ x: number; z: number; at: number }> = [];
+  ping(x: number, z: number) { this.pings = [...this.pings.filter((p) => this.time - p.at < 6), { x, z, at: this.time }]; }
+  now() { return this.time; }
+  /** Height on screen, in pixels, of one ground cell at a point: how large things there look. */
+  scaleAt(x: number, z: number): number { const d = this.camera.position.distanceTo(this.v3.set(x, 1, z)); return (this.renderer.domElement.clientHeight || 900) / (2 * d * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))); }
+  markOf(t: Parameters<typeof mark>[1]) { return mark(this.s, t); }
 
   dispose() { this.renderer.dispose(); }
 }

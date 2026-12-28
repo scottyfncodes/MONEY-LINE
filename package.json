@@ -10,7 +10,7 @@
     "preview": "vite preview --port 4173 --strictPort",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:e2e": "node e2e/loop.e2e.mjs"
+    "test:e2e": "node e2e/loop.e2e.mjs && node e2e/war.e2e.mjs && node e2e/errors.e2e.mjs"
   },
   "dependencies": {
     "react": "18.3.1",

@@ -72,5 +72,44 @@ class Audio {
     const g = this.ctx.createGain(); g.gain.value = 0.22 * near;
     src.connect(f).connect(g).connect(this.master); src.start(t);
   }
+  private shotAt = 0;
+  private noise: AudioBuffer | null = null;
+  /** A rifle, or the hammer of a Gatling: a crack, then the valley giving it back. */
+  shot(vol: number, heavy: boolean) {
+    if (!this.ctx || !this.master || !this.enabled || vol < 0.02) return;
+    const t = this.ctx.currentTime;
+    if (t - this.shotAt < (heavy ? 0.055 : 0.075)) return;
+    this.shotAt = t;
+    if (!this.noise) { const n = Math.floor(this.ctx.sampleRate * 0.5), b = this.ctx.createBuffer(1, n, this.ctx.sampleRate), d = b.getChannelData(0); for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1; this.noise = b; }
+    const burst = (freq: number, q: number, gain: number, at: number, len: number) => {
+      const src = this.ctx!.createBufferSource(); src.buffer = this.noise; src.playbackRate.value = 0.85 + Math.random() * 0.3;
+      const f = this.ctx!.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = q;
+      const g = this.ctx!.createGain(); g.gain.setValueAtTime(gain * vol, t + at); g.gain.exponentialRampToValueAtTime(0.0001, t + at + len);
+      src.connect(f).connect(g).connect(this.master!); src.start(t + at, Math.random() * 0.2, len + 0.02);
+    };
+    burst(1500 + Math.random() * 500, 0.5, 0.5, 0, 0.055); burst(320, 0.6, 0.55, 0, 0.12);
+    if (!heavy) burst(600, 0.8, 0.09, 0.16 + Math.random() * 0.05, 0.28);
+  }
+  /** The terminal's fire bell. */
+  bell(vol = 0.22) {
+    if (!this.ctx || !this.master || !this.enabled) return;
+    const t0 = this.ctx.currentTime;
+    for (let k = 0; k < 4; k++) for (const [r, a] of [[1, 1], [2.76, 0.45], [5.4, 0.2]]) {
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain(), t = t0 + k * 0.19; o.frequency.value = 660 * r;
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol * a, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.7);
+      o.connect(g).connect(this.master); o.start(t); o.stop(t + 0.75);
+    }
+  }
+  /** A telegraph sounder rattling off a few letters. */
+  telegraph(vol = 0.13) {
+    if (!this.ctx || !this.master || !this.enabled) return;
+    let t = this.ctx.currentTime + 0.05;
+    for (const c of '-.-. --.-') {
+      if (c === ' ') { t += 0.16; continue; }
+      const len = c === '.' ? 0.045 : 0.13;
+      for (const at of [t, t + len]) { const o = this.ctx.createOscillator(), g = this.ctx.createGain(); o.type = 'square'; o.frequency.value = at === t ? 1900 : 1350; g.gain.setValueAtTime(vol, at); g.gain.exponentialRampToValueAtTime(0.0001, at + 0.022); o.connect(g).connect(this.master); o.start(at); o.stop(at + 0.03); }
+      t += len + 0.06;
+    }
+  }
 }
 export const audio = new Audio();

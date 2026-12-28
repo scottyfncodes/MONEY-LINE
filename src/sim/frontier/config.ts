@@ -53,8 +53,8 @@ export const DIFFICULTY: Record<Difficulty, DifficultyDef> = {
 
 export interface RivalDef { id: Faction; company: string; short: string; baron: string; sign: string; seat: string; x: number; z: number; /** claims it goes for first, by deposit id */ first: number[]; color: string }
 export const RIVALS: RivalDef[] = [
-  { id: 1, company: 'Consolidated Pacific', short: 'Consolidated', baron: 'Cornelius Vane', sign: 'VANE', seat: 'Ransom', x: 162, z: 116, first: [8, 4, 5], color: '#6f9fe0' },
-  { id: 2, company: 'Harrow & Western', short: 'Harrow', baron: 'Augusta Harrow', sign: 'HARROW', seat: 'Harrow', x: 104, z: 170, first: [6, 7, 8], color: '#bb8fe0' },
+  { id: 1, company: 'Consolidated Pacific', short: 'Consolidated', baron: 'Cornelius Vane', sign: 'VANE', seat: 'Ransom', x: 162, z: 116, first: [8, 4, 5], color: '#5b8def' },
+  { id: 2, company: 'Harrow & Western', short: 'Harrow', baron: 'Augusta Harrow', sign: 'HARROW', seat: 'Harrow', x: 104, z: 170, first: [6, 7, 8], color: '#e59bd0' },
 ];
 export const rivalDef = (id: Faction) => RIVALS.find((r) => r.id === id)!;
 export const RIVAL = {
@@ -73,6 +73,8 @@ export const TOWNS: TownDef[] = [
   { id: 3, name: 'Harmony', x: 40, z: 166, pop: 340, blurb: 'Wheat, windmills and four churches.' },
   { id: 4, name: 'Sandoval', x: 166, z: 138, pop: 300, blurb: 'Adobe and copper dust on the edge of the mesas.' },
 ];
+/** A baron's name is on everything the company owns. */
+export const surname = (id: Faction) => rivalDef(id).baron.split(' ').pop()!;
 /** Rival seats are ordinary towns when no rival is playing from them. */
 export const SEAT_TOWNS: TownDef[] = [
   { id: 5, name: 'Ransom', x: 162, z: 116, pop: 380, blurb: 'A red-rock town with more ambition than water.' },
